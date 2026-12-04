@@ -24,7 +24,8 @@ Each node signs the derivation message with its own share locally; the coordinat
   direct-evidence liveness and can neither stall sessions nor slow derives.
 - **Proactive security.** `/refresh` rotates every share onto a new polynomial (same master):
   previously-leaked shares expire, derived keys never change.
-- **Restart persistence.** Shares can be sealed (ECIES to the node's own TEE key) and reloaded
+- **Restart persistence.** Shares can be sealed (AES-256-GCM under a key from tapp-server's
+  per-app root secret, tapp-server ≥ 0.12.0; ECIES to the node's own TEE key before) and reloaded
   across app restarts — the only mechanism that works at the threshold floor. A new TEE identity
   cannot decrypt an old blob (crash ≠ restart), and a stale blob is rejected by epoch.
 - **On-chain anchored identity.** Membership and authorization come from the TappRegistry
@@ -41,7 +42,7 @@ Each node signs the derivation message with its own share locally; the coordinat
 | `docs/TESTNET_E2E.md` | real-TEE + testnet end-to-end runbook (deploy, node replacement, …) |
 | `deploy/` | deployment templates: per-node compose (kms + TLS + log shipping) and the central monitoring host |
 | `test/local-cluster/` | self-contained 3-node e2e harness (mock chain + mock TEE, builds from source) |
-| `examples/dprf_client.rs` | reference `/app-key` client (EIP-191 sign + ECIES decrypt) |
+| `examples/dprf_client.rs` | reference `/app-key` client (EIP-191 sign + hybrid / ECIES decrypt) |
 | `vendor/uint-zigzag` | in-tree std-only fork un-rotting a yanked transitive dep (`core2`) |
 
 ## Quick start
@@ -98,9 +99,9 @@ fresh genesis.
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `POST /app-key` | EIP-191 by a signer of the **requested** `app_id` | derive; response ECIES-encrypted to the caller |
+| `POST /app-key` | EIP-191 by a signer of the **requested** `app_id` | derive; response encrypted to the caller — hybrid (secp256k1 + ML-KEM-768) when it offers an ML-KEM key, else ECIES (docs/CLUSTER.md §4) |
 | `POST /refresh` | EIP-191 by the **app owner** (`Refresh:{ts}`) | proactive share rotation (needs all members healthy, single epoch) |
-| `GET /peers` | — | cluster view: `cluster_epoch`, `own_id`, `group_pubkey`, `leading_holders`, `recovery_threshold` |
+| `GET /peers` | — | cluster view: `cluster_epoch`, `own_id`, `group_pubkey`, `leading_holders`, `recovery_threshold`; per peer `pq` (hybrid-capable), own `kem_pubkey_sha256` / `root_secret`, and the `[pq]` settings |
 | `GET /sealed-share` | — | latest sealed blob (ciphertext; for restart re-injection) |
 | `GET /health` | — | liveness — the process is serving. Says nothing about cluster state |
 | `GET /ready` | — | 200 only when this node holds a share and knows the group pubkey; 503 otherwise |

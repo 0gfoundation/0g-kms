@@ -9,6 +9,25 @@ pub struct Config {
     pub cluster: ClusterConfig,
     #[serde(default)]
     pub verifier: Option<VerifierConfig>,
+    #[serde(default)]
+    pub pq: PqConfig,
+}
+
+/// Whether a secret may still travel in ECIES alone, which a quantum adversary who recorded it
+/// can open later. Hybrid encryption (secp256k1 + ML-KEM-768) is used whenever the other side
+/// supports it; these refuse the fallback. Both default to off so a cluster upgrades node by
+/// node, and its consumers tapp-server by tapp-server: turn each on once every node, or every
+/// consumer, runs a version that speaks hybrid (`/peers` shows which nodes do).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PqConfig {
+    /// Refuse to send a partial, a share or a DKG p2p message to a peer without an ML-KEM key,
+    /// to accept one that arrived in ECIES, and to seal or reload a share without the root
+    /// secret (sealed-share envelope v1).
+    #[serde(default)]
+    pub require_cluster: bool,
+    /// Refuse an /app-key request that carries no ML-KEM key (tapp-server < 0.12.0).
+    #[serde(default)]
+    pub require_consumers: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

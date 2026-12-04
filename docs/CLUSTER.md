@@ -78,29 +78,55 @@ each loss; don't let live shares fall to `t-1`.
   "timestamp": 1730000000,
   "pubkey":    "<hex uncompressed secp256k1, 65 bytes>",
   "signature": "<hex EIP-191 personal_sign, 65 bytes r||s||v>",
-  "material":  "<hex, optional>"   // bound into the key alongside app_id
+  "material":  "<hex, optional>",  // bound into the key alongside app_id
+  "kem_pubkey":    "<hex ML-KEM-768 public key, optional>",
+  "kem_signature": "<hex EIP-191 over GetSecretResourceKem:{timestamp}:{sha256(kem_pubkey) hex}>"
 }
 ```
 - The signature is an **EIP-191 `personal_sign`** over `"GetSecretResource:{timestamp}"`.
-- Response: `{ "encrypted_secret": "<hex ECIES(app_key)>" }` — a 32-byte app key encrypted to
-  the caller's `pubkey`; decrypt with the matching secp256k1 private key.
+- Response: `{ "encrypted_secret": "<hex>", "scheme": "hybrid-v1" | "ecies" }` — the 32-byte
+  app key encrypted to the caller. With `kem_pubkey` (signed by the same key as the request)
+  it is **hybrid**: secp256k1 ECDH + ML-KEM-768, combined by HKDF, sealed with AES-256-GCM
+  (`src/hybrid_kem.rs`, identical to 0g-tapp's `tapp-common/src/hybrid_kem.rs`); decrypt with
+  both private keys. Without it, ECIES to `pubkey` — refused under `[pq] require_consumers`.
 - Deterministic: same `(app_id, material)` → same key, from any coordinator. Different
   `app_id` or `material` → different key.
 
 Reference client: `cargo run --example dprf_client -- <node_url> <app_id> <material_hex> <priv_hex>`
-(uses the repo's own `ecies`/`k256` so the response decrypts correctly).
+(uses the server's own `src/hybrid_kem.rs` and `ecies` so the response decrypts correctly; it
+offers an ML-KEM key unless `DPRF_CLIENT_ECIES=1`).
 
 ## 5. Authentication
 
 **Client → `/app-key`:** the request signature is recovered to an address, which must be in
 the on-chain `getNodeList(app_id)` signer list; `timestamp` must be within
-`timestamp_tolerance_secs` (±300s). The reply is ECIES-encrypted to the caller's pubkey.
+`timestamp_tolerance_secs` (±300s). The reply is encrypted to the caller (§4).
 
 **Node → node (all gRPC RPCs):** every call carries metadata `signature` + `timestamp`, where
 `signature` is a recoverable secp256k1 signature over `"kms:{method}:{timestamp}"`. The
 responder recovers the caller's address, checks the timestamp window, and verifies the caller
-is in the on-chain nodeList. Payloads (partials, shares, DKG round-1 p2p) are ECIES-encrypted
-to the recipient. Identity is anchored on the on-chain nodeList — no shared secrets.
+is in the on-chain nodeList. Payloads (partials, shares, DKG round-1 p2p) are encrypted to the
+recipient — hybrid (secp256k1 + ML-KEM-768) when its ML-KEM key is known, ECIES otherwise. A
+node vouches for an ML-KEM key with a signature by its node key over
+`"kms-kem:v1:" ‖ eth_addr ‖ u64be(signed_at) ‖ SHA-256(key)`; a key whose signature does not
+recover to its node is ignored. A node asking for something — a partial, its share — makes a
+fresh ML-KEM key for that request and sends it along (`DprfPartialRequest.caller_kem`,
+`ShardRequest.caller_kem`); the answer is sealed to it and the key is dropped once that is
+open, so a node key taken later cannot open answers recorded earlier. A DKG round-1 share is
+pushed to a node that did not ask, so it goes to the node's standing ML-KEM key, which the
+node gossips (`NodeInfo.kem`). Identity is anchored on the on-chain nodeList — no shared
+secrets.
+
+**Post-quantum.** ECIES to a secp256k1 key alone can be recorded now and opened once a quantum
+computer recovers that key from its (public) public key; hybrid needs ML-KEM broken as well.
+Rolled out node by node: an older node gets ECIES, and `/peers` shows each peer's `pq`. Once
+all are upgraded, `[pq] require_cluster = true` refuses the fallback (and the ECIES sealed
+share); once every consuming tapp-server is ≥ 0.12.0, `[pq] require_consumers = true` refuses
+requests without an ML-KEM key. Not covered: the master itself — a BLS12-381 scalar whose
+`group_pubkey` is public, from which a quantum computer computes it. Nor, yet, the DKG
+round-1 shares: the standing key they go to lasts until the node's VM reboots, so an attacker
+who records cluster traffic and later takes a node gets, besides its current share, the
+shares it was dealt in every refresh since that boot.
 
 ## 6. Refresh (proactive resharing)
 

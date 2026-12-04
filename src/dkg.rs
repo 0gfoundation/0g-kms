@@ -20,7 +20,8 @@ use gennaro_dkg::{
     Round3BroadcastData, Round4EchoBroadcastData,
 };
 
-use crate::crypto::{ecies_encrypt, sign_request, DkgGroup, DkgScalar};
+use crate::crypto::{sign_request, DkgGroup, DkgScalar};
+use crate::envelope::{seal_for, CONTEXT_KMS_DKG_P2P};
 use crate::grpc::send_dkg_round;
 use crate::server::AppState;
 
@@ -30,8 +31,11 @@ pub struct SessionPeer {
     /// 1-based participant id (nodeList position).
     pub id: u32,
     pub grpc_url: String,
-    /// Uncompressed secp256k1 pubkey (65 bytes) for round-1 p2p ECIES.
+    /// Uncompressed secp256k1 pubkey (65 bytes): the classical half of round-1 p2p encryption.
     pub pubkey: Vec<u8>,
+    /// ML-KEM-768 public key (gossiped, verified): the post-quantum half. `None` for a peer
+    /// that predates them, which then gets ECIES — unless `[pq] require_cluster`.
+    pub kem: Option<Vec<u8>>,
     /// Peer's current polynomial epoch (gossiped; 0 = no share). A peer with epoch > 0 holds
     /// a share and can act as a reshare dealer.
     pub epoch: u64,
@@ -84,7 +88,7 @@ async fn await_round(
     }
 }
 
-/// Send this node's round message to every peer (round-1 also carries per-peer ECIES p2p).
+/// Send this node's round message to every peer (round-1 also carries per-peer encrypted p2p).
 async fn broadcast_round(
     state: &AppState,
     session_id: &str,
@@ -129,7 +133,7 @@ where
     let expected: Vec<u32> = peers.iter().map(|p| p.id).collect();
     tracing::info!(session = %session_id, own_id, peers = expected.len(), "DKG session starting");
 
-    // ── Round 1: broadcast commitments + per-peer ECIES-encrypted p2p share ──
+    // ── Round 1: broadcast commitments + per-peer encrypted p2p share ──
     let (b1, p2p1) = participant.round1().map_err(|e| anyhow!("round1: {:?}", e))?;
     let b1_bytes = ser(&b1)?;
     let mut p2p_enc: HashMap<u32, Vec<u8>> = HashMap::new();
@@ -137,8 +141,14 @@ where
         let share = p2p1
             .get(&(peer.id as usize))
             .ok_or_else(|| anyhow!("missing round1 p2p for peer {}", peer.id))?;
-        let enc = ecies_encrypt(&peer.pubkey, &ser(share)?)
-            .map_err(|e| anyhow!("round1 p2p ecies for peer {}: {}", peer.id, e))?;
+        let enc = seal_for(
+            &peer.pubkey,
+            peer.kem.as_deref(),
+            state.config.pq.require_cluster,
+            CONTEXT_KMS_DKG_P2P,
+            &ser(share)?,
+        )
+        .map_err(|e| anyhow!("round1 p2p encryption for peer {}: {}", peer.id, e))?;
         p2p_enc.insert(peer.id, enc);
     }
     broadcast_round(state, session_id, 1, own_id, b1_bytes, &p2p_enc, peers).await?;

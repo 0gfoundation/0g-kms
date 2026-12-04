@@ -251,6 +251,12 @@ message GetAppSecretKeyResponse {
   bytes public_key = 4;         // Public key bytes (for verification)
   bytes eth_address = 5;        // Ethereum address (if applicable)
   bytes x25519_public_key = 6;  // 32-byte X25519 public key
+
+  // The app's root secret for this boot, 32 bytes (tapp-server >= 0.12.0; empty before):
+  // symmetric, derived beside the signer rather than from it, so a quantum adversary who
+  // recovers private_key from public_key learns nothing of it. The KMS derives its ML-KEM
+  // key and its sealed-share key from it. Rotates with the signer.
+  bytes root_secret = 7;
 }
 
 message GetAppInfoRequest {

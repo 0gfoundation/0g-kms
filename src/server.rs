@@ -11,7 +11,7 @@ use tokio::sync::RwLock;
 use crate::{
     chain::get_signer_addresses_for,
     config::Config,
-    crypto::ecies_encrypt,
+    envelope::{consumer_kem_message, seal_for, CONTEXT_KMS_APP_KEY},
     error::KmsError,
     grpc::collect_and_dprf,
     tee::NodeKey,
@@ -44,6 +44,13 @@ pub struct PeerInfo {
     /// decision, only compared against ours, so that a single node can detect a forked master
     /// instead of an operator diffing logs across every host.
     pub group_pubkey: Vec<u8>,
+    /// Peer's ML-KEM key with its own signature over it, verified on arrival
+    /// (`envelope::verified_kem_key`). `None` until learned — or for a peer that predates
+    /// them, which is then sent ECIES unless `[pq] require_cluster`.
+    pub kem: Option<crate::grpc::proto::KemKey>,
+    /// Keys this peer signed before this time are stale: it has since told us directly that
+    /// it has none (see `envelope::learn_kem`). Unix seconds; 0 = no such report.
+    pub kem_floor: u64,
 }
 
 impl PeerInfo {
@@ -174,11 +181,24 @@ pub struct AppKeyRequest {
     /// Optional — absent/empty derives purely from the `app_id` namespace.
     #[serde(default)]
     pub material: String,
+    /// hex-encoded ML-KEM-768 public key (1184 bytes) to encrypt to alongside `pubkey`
+    /// (tapp-server >= 0.12.0). Absent: the key comes back in ECIES, unless
+    /// `[pq] require_consumers`.
+    #[serde(default)]
+    pub kem_pubkey: String,
+    /// hex-encoded EIP-191 signature over "GetSecretResourceKem:{timestamp}:{sha256(kem) hex}"
+    /// by the same key as `signature`: the ML-KEM key is the requester's own, not one an
+    /// attacker on the path swapped in.
+    #[serde(default)]
+    pub kem_signature: String,
 }
 
 #[derive(Serialize)]
 pub struct AppKeyResponse {
-    pub encrypted_secret: String, // hex-encoded ECIES ciphertext
+    pub encrypted_secret: String, // hex-encoded ciphertext, in the envelope `scheme` names
+    /// "hybrid-v1" (secp256k1 + ML-KEM-768, src/hybrid_kem.rs) or "ecies". Absent from KMS
+    /// builds before hybrid encryption, whose answers are all ECIES.
+    pub scheme: &'static str,
 }
 
 pub async fn handle_app_key(
@@ -290,29 +310,85 @@ async fn app_key_inner(
     .await
         .map_err(KmsError::NotAttested)?;
 
+    // 2c. The keys the answer will be encrypted to, settled before anything is derived. The
+    //     secp256k1 key must be the requester's own: the signature covers only the timestamp,
+    //     so without this anyone who saw one request could replay it with a key of theirs and
+    //     have the app key encrypted to them. tapp-server has always sent its signing key here.
+    let pubkey_bytes = hex::decode(req.pubkey.trim_start_matches("0x"))
+        .map_err(|_| KmsError::BadRequest("invalid pubkey hex".into()))?;
+    // Length first: eth_address_from_pubkey slices past the 0x04 prefix.
+    let is_requesters = pubkey_bytes.len() == 65
+        && pubkey_bytes[0] == 0x04
+        && crate::auth::eth_address_from_pubkey(&pubkey_bytes) == recovered_addr;
+    if !is_requesters {
+        return Err(KmsError::InvalidSignature(
+            "pubkey is not the key that signed the request".into(),
+        ));
+    }
+    //     An ML-KEM key that is not the requester's, or none where one is required, costs the
+    //     cluster nothing either.
+    let kem = consumer_kem(&req, &recovered_addr)?;
+    if kem.is_none() && state.config.pq.require_consumers {
+        return Err(KmsError::BadRequest(
+            "this KMS answers only hybrid-encrypted, and the request offers no ML-KEM key \
+             (kem_pubkey): upgrade the requesting tapp-server to >= 0.12.0"
+                .into(),
+        ));
+    }
+
     // 3. Threshold-BLS DPRF: collect partials from ≥ threshold nodes and combine them into
     //    the app key, bound to (app_id, material). The master is never reconstructed.
     let material = hex::decode(req.material.trim_start_matches("0x"))
         .map_err(|_| KmsError::BadRequest("invalid material hex".into()))?;
     let (app_key, trace) = collect_and_dprf(state, &req.app_id, &material).await?;
 
-    // 4. ECIES encrypt for caller
-    let pubkey_bytes = hex::decode(req.pubkey.trim_start_matches("0x"))
-        .map_err(|_| KmsError::BadRequest("invalid pubkey hex".into()))?;
-    // The only realistic failure here is the caller's pubkey not being a valid curve point —
-    // `app_key` is ours and always well-formed — so this is the caller's mistake, not ours.
-    let ciphertext = ecies_encrypt(&pubkey_bytes, &app_key)
-        .map_err(|e| KmsError::BadRequest(format!("cannot encrypt to caller pubkey: {}", e)))?;
+    // 4. Encrypt for the caller: hybrid when it sent an ML-KEM key it vouches for.
+    // The only realistic failure here is a caller key that is not a valid curve point or
+    // ML-KEM key — `app_key` is ours and always well-formed — so it is the caller's mistake.
+    let ciphertext = seal_for(
+        &pubkey_bytes,
+        kem.as_deref(),
+        state.config.pq.require_consumers,
+        CONTEXT_KMS_APP_KEY,
+        &app_key,
+    )
+    .map_err(|e| KmsError::BadRequest(format!("cannot encrypt to caller: {}", e)))?;
 
     Ok((
         (
             StatusCode::OK,
             Json(AppKeyResponse {
                 encrypted_secret: hex::encode(ciphertext),
+                scheme: if kem.is_some() { "hybrid-v1" } else { "ecies" },
             }),
         ),
         trace,
     ))
+}
+
+/// The ML-KEM key an /app-key request asks its answer to be encrypted to, once its signature
+/// shows it comes from the requester itself (`requester`, recovered from the request
+/// signature). `None` when the request carries none. A key that is there but not vouched for
+/// is refused rather than ignored: the requester meant to get a hybrid answer.
+fn consumer_kem(req: &AppKeyRequest, requester: &Address) -> Result<Option<Vec<u8>>, KmsError> {
+    if req.kem_pubkey.is_empty() {
+        return Ok(None);
+    }
+    let kem = hex::decode(req.kem_pubkey.trim_start_matches("0x"))
+        .map_err(|_| KmsError::BadRequest("invalid kem_pubkey hex".into()))?;
+    crate::hybrid_kem::check_kem_public_key(&kem)
+        .map_err(|e| KmsError::BadRequest(format!("kem_pubkey: {e}")))?;
+    let signer = recover_eip191_address(
+        &consumer_kem_message(req.timestamp, &kem),
+        &req.kem_signature,
+    )?;
+    if signer != *requester {
+        return Err(KmsError::InvalidSignature(format!(
+            "kem_signature is by {:?}, the request by {:?}",
+            signer, requester
+        )));
+    }
+    Ok(Some(kem))
 }
 
 /// Recover the signer address of an EIP-191 personal_sign signature over `message`.
@@ -422,6 +498,9 @@ pub async fn handle_peers(State(state): State<AppState>) -> impl IntoResponse {
                 "epoch": p.epoch,
                 "live": p.is_live(now),
                 "last_seen": p.last_seen,
+                // Whether we encrypt to it hybrid (it gossiped an ML-KEM key it signed). All
+                // true is when [pq] require_cluster can be turned on.
+                "pq": p.kem.is_some(),
                 // Empty = the peer has not reported one (no share yet, or it predates the
                 // gossip field). That reads as unknown, not as a disagreement.
                 "group_pubkey": if p.group_pubkey.is_empty() {
@@ -448,6 +527,16 @@ pub async fn handle_peers(State(state): State<AppState>) -> impl IntoResponse {
             // the master.
             "own_id": v.own_id,
             "group_pubkey": own_gpk,
+            "kem_pubkey_sha256": hex::encode(crate::hybrid_kem::kem_public_key_digest(
+                state.signing_key.kem.public_key()
+            )),
+            // Whether the ML-KEM key and the sealed share are keyed from tapp-server's root
+            // secret (>= 0.12.0). false: random ML-KEM key per process, share sealed in ECIES.
+            "root_secret": state.signing_key.seal_key.is_some(),
+        },
+        "pq": {
+            "require_cluster": state.config.pq.require_cluster,
+            "require_consumers": state.config.pq.require_consumers,
         },
         "peers": peers,
         "threshold": v.threshold,
