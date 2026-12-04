@@ -10,7 +10,7 @@ use crate::{
     auth::verify_cluster_response,
     chain::get_signer_addresses,
     crypto::{
-        blsful_share_scalar, ecies_decrypt, gennaro_share_to_blsful, shard_signing_msg,
+        blsful_share_scalar, gennaro_share_to_blsful, shard_signing_msg,
         share_from_bytes, share_to_bytes, sign_request, split_master, DkgGroup, DkgScalar,
     },
     dkg::{run_session, SessionPeer},
@@ -137,9 +137,7 @@ async fn request_shard_from_peer(
     use tonic::metadata::MetadataValue;
     use tonic::transport::Channel;
 
-    mod proto {
-        tonic::include_proto!("kms_cluster");
-    }
+    use crate::grpc::proto;
     use proto::kms_cluster_client::KmsClusterClient;
 
     // Connection-level failures (bad URL, connect refused/timeout) = Unreachable: the peer
@@ -154,7 +152,12 @@ async fn request_shard_from_peer(
     // which must never be mistaken for "empty cluster" and never trigger master regeneration.
     let mut client = KmsClusterClient::new(channel);
 
-    let mut request = tonic::Request::new(());
+    // A key for this request alone (see `envelope`): the share is sealed to it.
+    let (kem, offer) = crate::envelope::request_kem(&state.signing_key)
+        .map_err(|e| SeedError::Declined(anyhow!("cannot sign an ML-KEM key: {}", e)))?;
+    let mut request = tonic::Request::new(proto::ShardRequest {
+        caller_kem: Some(offer),
+    });
     request.metadata_mut().insert(
         "signature",
         MetadataValue::try_from(hex::encode(sig))
@@ -197,8 +200,14 @@ async fn request_shard_from_peer(
         .await
         .map_err(|e| SeedError::Declined(anyhow!("shard response verification failed: {}", e)))?;
 
-    let shard_bytes = ecies_decrypt(&state.signing_key.private_key, &resp.ciphertext)
-        .map_err(|e| SeedError::Declined(anyhow!("ECIES decrypt failed: {}", e)))?;
+    let shard_bytes = crate::envelope::open_reply(
+        &state.signing_key,
+        &kem,
+        state.config.pq.require_cluster,
+        crate::envelope::CONTEXT_KMS_SHARD,
+        &resp.ciphertext,
+    )
+    .map_err(|e| SeedError::Declined(anyhow!("shard decrypt failed: {}", e)))?;
 
     Ok(ShardState {
         shard_index: resp.shard_index,
@@ -293,6 +302,7 @@ async fn assemble_participants(state: &AppState) -> Result<Option<Membership>> {
                     id,
                     grpc_url: info.grpc_url.clone(),
                     pubkey: info.pubkey.clone(),
+                    kem: info.kem.as_ref().map(|k| k.public_key.clone()),
                     epoch: info.epoch,
                 })
             }
@@ -336,6 +346,7 @@ async fn resolve_peers(state: &AppState, ids: &[u32], own_id: u32) -> Result<Vec
                 id,
                 grpc_url: info.grpc_url.clone(),
                 pubkey: info.pubkey.clone(),
+                kem: info.kem.as_ref().map(|k| k.public_key.clone()),
                 epoch: info.epoch,
             }),
             _ => return Err(anyhow!("reshare participant {} not discovered via gossip", id)),
@@ -374,42 +385,15 @@ pub fn sealed_share_path(state: &AppState) -> Option<String> {
 
 /// Store a freshly-obtained share + group pubkey, and emit the sealed base64 blob to the log
 /// (`SEALED_SHARE=<b64url>`) so the deploy pipeline can re-inject it via `KMS_SEALED_SHARE` on
-/// the next restart. The blob is ECIES-sealed to this node's own TEE key — safe to log.
+/// the next restart. The blob is sealed to this node's own TEE identity (`seal`) — safe to log.
 async fn store_share(state: &AppState, shard: ShardState, group_pubkey: Vec<u8>) {
-    match crate::crypto::pubkey_from_private(&state.signing_key.private_key) {
-        Ok(pk) => {
-            let rec = crate::seal::SealedShareV1::new(
-                shard.shard_index,
-                shard.epoch,
-                group_pubkey.clone(),
-                shard.shard_bytes.clone(),
-            );
-            match crate::seal::seal_b64(&pk, &rec) {
-                Ok(b64) => {
-                    // Capture channels for restart persistence: the log line and
-                    // GET /sealed-share (pipeline capture → env re-inject), plus — when
-                    // KMS_SEALED_SHARE_PATH points at a durable volume — an auto-persisted
-                    // file that a restart reloads with zero pipeline involvement.
-                    *state.sealed_share.write().await = Some(b64.clone());
-                    if let Some(path) = sealed_share_path(state) {
-                        if let Err(e) = crate::seal::write_blob_file(&path, &b64) {
-                            crate::metrics::inc(&crate::metrics::m().sealed_persist_fail);
-                            tracing::warn!(error = %e, "failed to persist sealed share to file");
-                        }
-                    }
-                    info!(epoch = shard.epoch, "SEALED_SHARE={}", b64);
-                }
-                Err(e) => {
-                    crate::metrics::inc(&crate::metrics::m().sealed_persist_fail);
-                    tracing::warn!(error = %e, "failed to seal share for persistence");
-                }
-            }
-        }
-        Err(e) => {
-            crate::metrics::inc(&crate::metrics::m().sealed_persist_fail);
-            tracing::warn!(error = %e, "failed to derive own pubkey for sealing");
-        }
-    }
+    let rec = crate::seal::SealedShareV1::new(
+        shard.shard_index,
+        shard.epoch,
+        group_pubkey.clone(),
+        shard.shard_bytes.clone(),
+    );
+    persist_sealed(state, &rec).await;
     // Anchor the master against the baseline recorded on first formation, and freeze how long
     // this node took to come back. Both go through here because this is the single point every
     // share adoption except the sealed fast path passes through.
@@ -417,6 +401,29 @@ async fn store_share(state: &AppState, shard: ShardState, group_pubkey: Vec<u8>)
     crate::metrics::note_share_acquired();
     *state.group_pubkey.write().await = Some(group_pubkey);
     *state.shard.write().await = Some(shard);
+}
+
+/// Seal `rec` for this node and publish it on every restart channel: the log line and
+/// GET /sealed-share (pipeline capture → env re-inject), plus — when KMS_SEALED_SHARE_PATH
+/// points at a durable volume — an auto-persisted file a restart reloads with zero pipeline
+/// involvement.
+async fn persist_sealed(state: &AppState, rec: &crate::seal::SealedShareV1) {
+    match crate::seal::seal_b64(&state.signing_key, rec, state.config.pq.require_cluster) {
+        Ok(b64) => {
+            *state.sealed_share.write().await = Some(b64.clone());
+            if let Some(path) = sealed_share_path(state) {
+                if let Err(e) = crate::seal::write_blob_file(&path, &b64) {
+                    crate::metrics::inc(&crate::metrics::m().sealed_persist_fail);
+                    tracing::warn!(error = %e, "failed to persist sealed share to file");
+                }
+            }
+            info!(epoch = rec.epoch, "SEALED_SHARE={}", b64);
+        }
+        Err(e) => {
+            crate::metrics::inc(&crate::metrics::m().sealed_persist_fail);
+            tracing::warn!(error = %e, "failed to seal share for persistence");
+        }
+    }
 }
 
 /// Boot-time persistence: if `KMS_SEALED_SHARE` is set, unseal it with this node's TEE key and
@@ -454,7 +461,7 @@ async fn try_reload_sealed(state: &AppState) -> bool {
             }
         }
     };
-    let rec = match crate::seal::unseal_b64(&b64, &state.signing_key.private_key) {
+    let rec = match crate::seal::unseal_b64(&b64, &state.signing_key, state.config.pq.require_cluster) {
         Ok(Some(r)) => r,
         Ok(None) => {
             crate::metrics::inc(&crate::metrics::m().sealed_identity_mismatch);
@@ -492,8 +499,16 @@ async fn try_reload_sealed(state: &AppState) -> bool {
         shard_index = rec.shard_index,
         "reloaded sealed share from KMS_SEALED_SHARE (no rejoin needed)"
     );
-    // The adopted blob is also the current sealed share — expose it on /sealed-share.
-    *state.sealed_share.write().await = Some(b64.trim().to_string());
+    if state.signing_key.seal_key.is_some() && crate::seal::is_ecies_envelope(&b64) {
+        // Sealed before this node had a sealing key (an older KMS build, or tapp-server <
+        // 0.12.0): re-seal it in the symmetric envelope now rather than at the next share
+        // change, so the ECIES copy stops being the one that is logged and persisted.
+        info!("re-sealing the reloaded share in the symmetric envelope (v2)");
+        persist_sealed(state, &rec).await;
+    } else {
+        // The adopted blob is also the current sealed share — expose it on /sealed-share.
+        *state.sealed_share.write().await = Some(b64.trim().to_string());
+    }
     crate::metrics::check_master_baseline(sealed_share_path(state).as_deref(), &rec.master_id);
     crate::metrics::note_share_acquired();
     *state.group_pubkey.write().await = Some(rec.master_id);

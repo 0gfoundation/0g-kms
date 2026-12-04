@@ -43,3 +43,11 @@ seeds = [
 # pubkeys = ["<SHA256_OF_SCAN_SPKI_DER_HEX>"]
 # # QoS tier only, not a security boundary — plaintext here is fine.
 # api_key = "<SCAN_API_KEY>"
+
+# Post-quantum transport. Secrets between nodes, and to consumers, travel hybrid-encrypted
+# (secp256k1 + ML-KEM-768) whenever the other side supports it; these refuse the ECIES-only
+# fallback. Leave off while upgrading; turn each on once /peers shows every peer `pq: true`
+# (require_cluster), or once every consuming tapp-server is >= 0.12.0 (require_consumers).
+# [pq]
+# require_cluster   = false
+# require_consumers = false

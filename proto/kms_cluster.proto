@@ -1,7 +1,6 @@
 syntax = "proto3";
 package kms_cluster;
 
-import "google/protobuf/empty.proto";
 
 // ─── Inter-node KMS protocol ──────────────────────────────────────────────────
 //
@@ -13,7 +12,9 @@ import "google/protobuf/empty.proto";
 // Responder auth flow:
 //   1. Recover caller's public key + eth address from signature.
 //   2. Call getNodeList(own_app_id) on-chain; verify caller address is in the list.
-//   3. ECIES-encrypt response with caller's recovered secp256k1 public key.
+//   3. Encrypt the response to the caller: hybrid (secp256k1 ECDH + ML-KEM-768, see
+//      src/hybrid_kem.rs) when the caller's ML-KEM key is known and vouched for by its node
+//      key (KemKey), ECIES with its recovered secp256k1 public key otherwise.
 
 service KmsCluster {
   // Threshold-BLS DPRF: return this node's partial evaluation f(i)·H(msg) for the
@@ -23,7 +24,7 @@ service KmsCluster {
   rpc GetDprfPartial(DprfPartialRequest) returns (EncryptedPartial);
 
   // Return this node's own shard, encrypted for the caller.
-  rpc GetShardContribution(google.protobuf.Empty) returns (EncryptedShard);
+  rpc GetShardContribution(ShardRequest) returns (EncryptedShard);
 
   // Assign and return the shard that belongs to the caller.
   //   - Init:     start node holds all N shards; assigns one based on
@@ -31,7 +32,7 @@ service KmsCluster {
   //   - Recovery: coordinator collects shards from all healthy peers,
   //               reconstructs masterKey, identifies the missing shard_index,
   //               generates the missing shard and returns it to the caller.
-  rpc RequestShard(google.protobuf.Empty) returns (EncryptedShard);
+  rpc RequestShard(ShardRequest) returns (EncryptedShard);
 
   // Gossip: exchange membership information.
   // Caller sends its own NodeInfo; responder updates its peer table and
@@ -54,9 +55,30 @@ service KmsCluster {
 
 // ─── DPRF messages ────────────────────────────────────────────────────────────
 
+// A node's ML-KEM-768 encapsulation key, vouched for by its node key: `signature` is the
+// node's recoverable secp256k1 signature (65 bytes) over
+//   "kms-kem:v1:" ‖ eth_addr (20 bytes) ‖ u64be(signed_at) ‖ SHA-256(public_key)
+// (keccak256 prehash, like every other signature here). A key whose signature does not
+// recover to the node it is attributed to is ignored; of two that do, the later `signed_at`
+// wins, so a key from before the node restarted cannot be replayed over its current one. A
+// node signs afresh each time it sends its key. Absent from nodes predating hybrid
+// encryption: they are sent ECIES, unless [pq] require_cluster refuses that.
+message KemKey {
+  bytes  public_key = 1;  // 1184 bytes
+  bytes  signature  = 2;
+  uint64 signed_at  = 3;  // unix seconds
+}
+
 message DprfPartialRequest {
   string app_id   = 1;  // namespace (must match the responder's on-chain app_id)
   bytes  material = 2;   // caller-supplied derivation material (opaque to the KMS)
+  KemKey caller_kem = 3; // an ML-KEM key the caller made for this request: the partial comes back hybrid-encrypted to it
+}
+
+// Was google.protobuf.Empty: an empty message on the wire, so old and new nodes still
+// understand each other (an old node ignores caller_kem; a new one sees it absent).
+message ShardRequest {
+  KemKey caller_kem = 1; // an ML-KEM key the caller made for this request: the shard comes back hybrid-encrypted to it
 }
 
 message EncryptedPartial {
@@ -94,6 +116,7 @@ message NodeInfo {
                         // node can tell on its own that the cluster has forked into two masters
                         // instead of an operator diffing logs across every host. Empty from a
                         // node that predates this field, which reads as "unknown", not "differs".
+  KemKey kem          = 6;  // the node's ML-KEM key, for DKG round-1 p2p shares sent to it
 }
 
 message GossipRequest {
@@ -111,7 +134,8 @@ message DkgRoundMsg {
   uint32 round      = 2;  // 1..5
   uint32 from_index = 3;  // sender's 1-based nodeList participant id
   bytes  broadcast  = 4;  // serde_bare(RoundNBroadcastData) — broadcast to all participants
-  bytes  p2p        = 5;  // ECIES(serde_bare(Round1P2PData)) for THIS recipient (round 1 only)
+  bytes  p2p        = 5;  // serde_bare(Round1P2PData) encrypted for THIS recipient (round 1 only):
+                         // hybrid when its ML-KEM key is known (gossip), else ECIES
 }
 
 message DkgRoundAck {}

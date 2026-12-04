@@ -5,6 +5,8 @@ mod crypto;
 mod dkg;
 mod error;
 mod grpc;
+mod hybrid_kem;
+mod envelope;
 mod init;
 mod metrics;
 mod seal;
