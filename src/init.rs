@@ -10,8 +10,8 @@ use crate::{
     auth::verify_cluster_response,
     chain::get_signer_addresses,
     crypto::{
-        blsful_share_scalar, gennaro_share_to_blsful, shard_signing_msg,
-        share_from_bytes, share_to_bytes, sign_request, split_master, DkgGroup, DkgScalar,
+        blsful_share_scalar, gennaro_share_to_blsful, shard_signing_msg, share_from_bytes,
+        share_to_bytes, split_master, DkgGroup, DkgScalar,
     },
     dkg::{run_session, SessionPeer},
     server::{AppState, ShardState},
@@ -100,12 +100,9 @@ pub async fn join_cluster(state: &AppState) -> Result<JoinResult> {
 
     info!(seeds = ?seeds, "Joining cluster — requesting shard from seeds");
 
-    let timestamp = chrono::Utc::now().timestamp();
-    let sig = sign_request(&state.signing_key.private_key, "RequestShard", timestamp)?;
-
     let mut any_reachable = false;
     for seed_url in seeds {
-        match request_shard_from_peer(seed_url, &sig, timestamp, state).await {
+        match request_shard_from_peer(seed_url, state).await {
             Ok(shard) => {
                 info!(peer = %seed_url, shard_index = shard.shard_index, "Shard received and stored");
                 *state.shard.write().await = Some(shard);
@@ -130,11 +127,8 @@ pub async fn join_cluster(state: &AppState) -> Result<JoinResult> {
 
 async fn request_shard_from_peer(
     peer_url: &str,
-    sig: &[u8],
-    timestamp: i64,
     state: &AppState,
 ) -> std::result::Result<ShardState, SeedError> {
-    use tonic::metadata::MetadataValue;
     use tonic::transport::Channel;
 
     use crate::grpc::proto;
@@ -155,19 +149,15 @@ async fn request_shard_from_peer(
     // A key for this request alone (see `envelope`): the share is sealed to it.
     let (kem, offer) = crate::envelope::request_kem(&state.signing_key)
         .map_err(|e| SeedError::Declined(anyhow!("cannot sign an ML-KEM key: {}", e)))?;
-    let mut request = tonic::Request::new(proto::ShardRequest {
-        caller_kem: Some(offer),
-    });
-    request.metadata_mut().insert(
-        "signature",
-        MetadataValue::try_from(hex::encode(sig))
-            .map_err(|e| SeedError::Declined(anyhow!("bad signature metadata: {}", e)))?,
-    );
-    request.metadata_mut().insert(
-        "timestamp",
-        MetadataValue::try_from(timestamp.to_string())
-            .map_err(|e| SeedError::Declined(anyhow!("bad timestamp metadata: {}", e)))?,
-    );
+    let request = crate::auth::signed_call(
+        &state.signing_key,
+        &state.config,
+        "RequestShard",
+        proto::ShardRequest {
+            caller_kem: Some(offer),
+        },
+    )
+    .map_err(|e| SeedError::Declined(anyhow!("cannot sign the request: {}", e)))?;
 
     let resp = client
         .request_shard(request)
@@ -647,8 +637,6 @@ async fn run_reshare_recovery(state: &AppState, m: Membership) -> Result<()> {
     dealer_ids.sort_unstable();
 
     // Trigger each live dealer to participate.
-    let ts = chrono::Utc::now().timestamp();
-    let sig = sign_request(&state.signing_key.private_key, "StartReshare", ts)?;
     for peer in &dealers {
         if let Err(e) = crate::grpc::send_start_reshare(
             &peer.grpc_url,
@@ -656,8 +644,8 @@ async fn run_reshare_recovery(state: &AppState, m: Membership) -> Result<()> {
             own_id,
             dealer_ids.clone(),
             new_epoch,
-            &sig,
-            ts,
+            &state.signing_key,
+            &state.config,
         )
         .await
         {
@@ -861,8 +849,6 @@ pub async fn trigger_refresh(state: &AppState) -> Result<()> {
     let session_id = format!("refresh:{}:{}:{}", state.config.tapp.app_id, new_epoch, nonce);
 
     // Tell every peer to join the refresh as a dealer (recovering_id = 0: pure refresh).
-    let ts = chrono::Utc::now().timestamp();
-    let sig = sign_request(&state.signing_key.private_key, "StartReshare", ts)?;
     for peer in &peers {
         if let Err(e) = crate::grpc::send_start_reshare(
             &peer.grpc_url,
@@ -870,8 +856,8 @@ pub async fn trigger_refresh(state: &AppState) -> Result<()> {
             0,
             dealer_ids.clone(),
             new_epoch,
-            &sig,
-            ts,
+            &state.signing_key,
+            &state.config,
         )
         .await
         {

@@ -3,17 +3,18 @@ use std::sync::Arc;
 
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use ethers::types::Address;
-use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha3::{Digest, Keccak256};
+use sha2::Sha256;
+use sha3::Digest;
 use tokio::sync::RwLock;
 
 use crate::{
+    app_request,
     chain::get_signer_addresses_for,
     config::Config,
     envelope::{consumer_kem_message, seal_for, CONTEXT_KMS_APP_KEY},
     error::KmsError,
-    grpc::collect_and_dprf,
+    grpc::{collect_and_dprf, proto::AppRequest},
     tee::NodeKey,
 };
 
@@ -188,8 +189,20 @@ pub struct AppKeyRequest {
     pub timestamp: i64,
     /// hex-encoded secp256k1 public key (65 bytes, uncompressed) for ECIES encryption
     pub pubkey: String,
-    /// hex-encoded recoverable secp256k1 signature over "GetSecretResource:{timestamp}"
+    /// hex-encoded EIP-191 signature over "GetSecretResource:{timestamp}", for a KMS that
+    /// predates `request_signature`; ignored when that is present. It covers nothing else, so
+    /// whoever saw one could change the rest of the request.
+    #[serde(default)]
     pub signature: String,
+    /// hex-encoded EIP-191 signature over the whole request (`app_request::message_v2`):
+    /// "GetSecretResource:v2:{timestamp}:{nonce}:{version}:{material hex}:{pubkey hex}:
+    /// {sha256(kem_pubkey) hex, or empty}:{app_id}". Accepted once. Required for version 2,
+    /// and for everything under `[auth] require_full_consumers` (tapp-server >= 0.12.0).
+    #[serde(default)]
+    pub request_signature: String,
+    /// Random hex (16 to 64 digits), new for every request; part of `request_signature`.
+    #[serde(default)]
+    pub nonce: String,
     /// hex-encoded derivation material, bound into the derived key alongside `app_id`
     /// (opaque to the KMS; for AgenticID = chainId ‖ contractAddress ‖ sealId).
     /// Optional — absent/empty derives purely from the `app_id` namespace.
@@ -202,7 +215,7 @@ pub struct AppKeyRequest {
     pub kem_pubkey: String,
     /// hex-encoded EIP-191 signature over "GetSecretResourceKem:{timestamp}:{sha256(kem) hex}"
     /// by the same key as `signature`: the ML-KEM key is the requester's own, not one an
-    /// attacker on the path swapped in.
+    /// attacker on the path swapped in. Not needed with `request_signature`, which covers it.
     #[serde(default)]
     pub kem_signature: String,
     /// Which derivation: 1 (default) = the BLS master alone; 2 = both the BLS master and the
@@ -306,12 +319,63 @@ async fn app_key_inner(
         )));
     }
 
-    // 2. Verify signature (EIP-191 personal_sign): recover eth address,
-    //    check against on-chain signer list.
-    //    Signed payload: "\x19Ethereum Signed Message:\n{len}" + "GetSecretResource:{ts}"
-    //    hashed with Keccak-256. Compatible with wallet.signMessage / personal_sign.
-    let message = format!("GetSecretResource:{}", req.timestamp);
-    let recovered_addr = recover_eip191_address(&message, &req.signature)?;
+    // 2. Who asks: the signer of the request (EIP-191 personal_sign), one of the app's
+    //    on-chain signers. Its signature covers the whole request (`request_signature`, scheme
+    //    2) or, from tapp-server < 0.12.0, the timestamp only (`signature`, scheme 1). The same
+    //    signed request goes to every node asked for a partial, which checks it too
+    //    (`app_request::check_forwarded`).
+    let material = hex::decode(req.material.trim_start_matches("0x"))
+        .map_err(|_| KmsError::BadRequest("invalid material hex".into()))?;
+    let pubkey_bytes = hex::decode(req.pubkey.trim_start_matches("0x"))
+        .map_err(|_| KmsError::BadRequest("invalid pubkey hex".into()))?;
+    let kem_offered = if req.kem_pubkey.is_empty() {
+        None
+    } else {
+        let kem = hex::decode(req.kem_pubkey.trim_start_matches("0x"))
+            .map_err(|_| KmsError::BadRequest("invalid kem_pubkey hex".into()))?;
+        crate::hybrid_kem::check_kem_public_key(&kem)
+            .map_err(|e| KmsError::BadRequest(format!("kem_pubkey: {e}")))?;
+        Some(kem)
+    };
+    let app_request = if !req.request_signature.is_empty() {
+        AppRequest {
+            scheme: app_request::SCHEME_FULL,
+            timestamp: req.timestamp,
+            nonce: req.nonce.clone(),
+            version: req.version,
+            pubkey: pubkey_bytes.clone(),
+            kem_sha256: kem_offered
+                .as_ref()
+                .map(|k| Sha256::digest(k).to_vec())
+                .unwrap_or_default(),
+            signature: hex::decode(req.request_signature.trim_start_matches("0x"))
+                .map_err(|_| KmsError::InvalidSignature("invalid request_signature hex".into()))?,
+        }
+    } else {
+        if state.config.auth.require_full_consumers {
+            return Err(KmsError::InvalidSignature(
+                "this KMS accepts only requests signed in full (request_signature): upgrade the \
+                 requesting tapp-server to >= 0.12.0"
+                    .into(),
+            ));
+        }
+        if req.version == 2 {
+            return Err(KmsError::BadRequest(
+                "version 2 needs the request signed in full (request_signature)".into(),
+            ));
+        }
+        AppRequest {
+            scheme: app_request::SCHEME_TIMESTAMP_ONLY,
+            timestamp: req.timestamp,
+            signature: hex::decode(req.signature.trim_start_matches("0x"))
+                .map_err(|_| KmsError::InvalidSignature("invalid signature hex".into()))?,
+            ..Default::default()
+        }
+    };
+    let message = app_request::signed_message(&app_request, &req.app_id, &material)
+        .map_err(KmsError::BadRequest)?;
+    let recovered_addr = app_request::recover_eip191(&message, &app_request.signature)
+        .map_err(KmsError::InvalidSignature)?;
 
     let signer_addresses = get_signer_addresses_for(
         &state.config.chain.rpc_url,
@@ -325,6 +389,7 @@ async fn app_key_inner(
         return Err(KmsError::AppNotFound(req.app_id.clone()));
     }
     if !signer_addresses.contains(&recovered_addr) {
+        // Also what a request altered on the way looks like: it recovers to someone else.
         return Err(KmsError::InvalidSignature(format!(
             "recovered address {:?} not in on-chain signer list for app {}",
             recovered_addr, req.app_id
@@ -343,11 +408,10 @@ async fn app_key_inner(
         .map_err(KmsError::NotAttested)?;
 
     // 2c. The keys the answer will be encrypted to, settled before anything is derived. The
-    //     secp256k1 key must be the requester's own: the signature covers only the timestamp,
-    //     so without this anyone who saw one request could replay it with a key of theirs and
-    //     have the app key encrypted to them. tapp-server has always sent its signing key here.
-    let pubkey_bytes = hex::decode(req.pubkey.trim_start_matches("0x"))
-        .map_err(|_| KmsError::BadRequest("invalid pubkey hex".into()))?;
+    //     secp256k1 key must be the requester's own: a scheme-1 signature covers only the
+    //     timestamp, so without this anyone who saw one request could replay it with a key of
+    //     theirs and have the app key encrypted to them. tapp-server has always sent its
+    //     signing key here.
     // Length first: eth_address_from_pubkey slices past the 0x04 prefix.
     let is_requesters = pubkey_bytes.len() == 65
         && pubkey_bytes[0] == 0x04
@@ -359,7 +423,12 @@ async fn app_key_inner(
     }
     //     An ML-KEM key that is not the requester's, or none where one is required, costs the
     //     cluster nothing either.
-    let kem = consumer_kem(&req, &recovered_addr)?;
+    let kem = match (&kem_offered, app_request.scheme) {
+        // Covered by the request signature.
+        (Some(_), app_request::SCHEME_FULL) => kem_offered,
+        (Some(k), _) => Some(consumer_kem(&req, k, &recovered_addr)?),
+        (None, _) => None,
+    };
     if req.version != 1 && req.version != 2 {
         return Err(KmsError::BadRequest(format!(
             "unknown version {}: this KMS derives version 1 or 2",
@@ -382,20 +451,44 @@ async fn app_key_inner(
         ));
     }
 
+    // 2d. Once. A request signed in full is used for one derivation: here, and at every node
+    //     it is forwarded to, for this node as coordinator only. Last, so only an authorised
+    //     request takes room.
+    if app_request.scheme == app_request::SCHEME_FULL {
+        let key =
+            crate::auth::replay_key(app_request::USED_BY, &recovered_addr, message.as_bytes());
+        let own = Address::from(state.signing_key.eth_address);
+        if crate::auth::first_user(
+            key,
+            own,
+            req.timestamp,
+            state.config.server.timestamp_tolerance_secs,
+        )
+        .is_err()
+            || !crate::auth::first_use(
+                crate::auth::replay_key("app-key", &recovered_addr, message.as_bytes()),
+                req.timestamp,
+                state.config.server.timestamp_tolerance_secs,
+            )
+        {
+            return Err(KmsError::InvalidSignature(
+                "this request was already used: sign every request anew".into(),
+            ));
+        }
+    }
+
     // 3. Threshold-BLS DPRF: collect partials from ≥ threshold nodes and combine them into
     //    the app key, bound to (app_id, material). The master is never reconstructed.
-    let material = hex::decode(req.material.trim_start_matches("0x"))
-        .map_err(|_| KmsError::BadRequest("invalid material hex".into()))?;
     let (app_key, trace) = if req.version == 2 {
         // Both masters' derivations of the same (app_id, material), collected at once.
         let ((v1, mut trace), (from_k, k_servers)) = tokio::try_join!(
-            collect_and_dprf(state, &req.app_id, &material),
-            crate::kmaster::collect(state, &req.app_id, &material),
+            collect_and_dprf(state, &req.app_id, &material, &app_request),
+            crate::kmaster::collect(state, &req.app_id, &material, &app_request),
         )?;
         trace.k_servers = k_servers;
         (crate::kmaster::v2_key(&v1, &from_k), trace)
     } else {
-        collect_and_dprf(state, &req.app_id, &material).await?
+        collect_and_dprf(state, &req.app_id, &material, &app_request).await?
     };
 
     // 4. Encrypt for the caller: hybrid when it sent an ML-KEM key it vouches for.
@@ -434,16 +527,9 @@ async fn app_key_inner(
 /// shows it comes from the requester itself (`requester`, recovered from the request
 /// signature). `None` when the request carries none. A key that is there but not vouched for
 /// is refused rather than ignored: the requester meant to get a hybrid answer.
-fn consumer_kem(req: &AppKeyRequest, requester: &Address) -> Result<Option<Vec<u8>>, KmsError> {
-    if req.kem_pubkey.is_empty() {
-        return Ok(None);
-    }
-    let kem = hex::decode(req.kem_pubkey.trim_start_matches("0x"))
-        .map_err(|_| KmsError::BadRequest("invalid kem_pubkey hex".into()))?;
-    crate::hybrid_kem::check_kem_public_key(&kem)
-        .map_err(|e| KmsError::BadRequest(format!("kem_pubkey: {e}")))?;
+fn consumer_kem(req: &AppKeyRequest, kem: &[u8], requester: &Address) -> Result<Vec<u8>, KmsError> {
     let signer = recover_eip191_address(
-        &consumer_kem_message(req.timestamp, &kem),
+        &consumer_kem_message(req.timestamp, kem),
         &req.kem_signature,
     )?;
     if signer != *requester {
@@ -452,38 +538,16 @@ fn consumer_kem(req: &AppKeyRequest, requester: &Address) -> Result<Option<Vec<u
             signer, requester
         )));
     }
-    Ok(Some(kem))
+    Ok(kem.to_vec())
 }
 
 /// Recover the signer address of an EIP-191 personal_sign signature over `message`.
 /// Accepts both normalized (0/1) and Ethereum-style (27/28) v bytes — compatible with
 /// wallet.signMessage / personal_sign / `cast wallet sign`.
 fn recover_eip191_address(message: &str, signature_hex: &str) -> Result<Address, KmsError> {
-    let prefixed = format!("\x19Ethereum Signed Message:\n{}{}", message.len(), message);
-    let hash = Keccak256::digest(prefixed.as_bytes());
-
-    let sig_bytes = hex::decode(signature_hex.trim_start_matches("0x"))
+    let sig = hex::decode(signature_hex.trim_start_matches("0x"))
         .map_err(|_| KmsError::InvalidSignature("invalid signature hex".into()))?;
-    if sig_bytes.len() != 65 {
-        return Err(KmsError::InvalidSignature(format!(
-            "signature must be 65 bytes (r||s||v), got {}",
-            sig_bytes.len()
-        )));
-    }
-    let sig = Signature::from_slice(&sig_bytes[..64])
-        .map_err(|_| KmsError::InvalidSignature("cannot parse r||s".into()))?;
-    let rid_byte = match sig_bytes[64] {
-        v @ (0 | 1) => v,
-        v @ (27 | 28) => v - 27,
-        v => return Err(KmsError::InvalidSignature(format!("invalid v byte: {}", v))),
-    };
-    let rid = RecoveryId::try_from(rid_byte)
-        .map_err(|_| KmsError::InvalidSignature("invalid recovery id".into()))?;
-    let verifying_key = VerifyingKey::recover_from_prehash(&hash, &sig, rid)
-        .map_err(|_| KmsError::InvalidSignature("cannot recover signer".into()))?;
-    let pubkey = verifying_key.to_encoded_point(false);
-    let addr_hash = Keccak256::digest(&pubkey.as_bytes()[1..]);
-    Ok(Address::from_slice(&addr_hash[12..]))
+    app_request::recover_eip191(message, &sig).map_err(KmsError::InvalidSignature)
 }
 
 #[derive(Deserialize)]
@@ -526,6 +590,16 @@ pub async fn handle_refresh(
         )));
     }
 
+    // Once: a refresh is cluster-wide, and nothing else in the request tells two apart.
+    if !crate::auth::first_use(
+        crate::auth::replay_key("refresh", &recovered, message.as_bytes()),
+        req.timestamp,
+        state.config.server.timestamp_tolerance_secs,
+    ) {
+        return Err(KmsError::InvalidSignature(
+            "this refresh request was already used: sign a new one".into(),
+        ));
+    }
     tracing::info!(operator = ?recovered, "refresh authorized by app owner");
     let outcome = crate::init::trigger_refresh(&state).await;
     let mt = crate::metrics::m();
@@ -565,6 +639,10 @@ pub async fn handle_peers(State(state): State<AppState>) -> impl IntoResponse {
                 // Whether we encrypt to it hybrid (it gossiped an ML-KEM key it signed). All
                 // true is when [pq] require_cluster can be turned on.
                 "pq": p.kem.is_some(),
+                // Whether it has signed a call to us in full (signature-v2) since we started;
+                // its calls signed the old way are refused from then on. All true (once each
+                // has gossiped to us) is when [auth] require_full_cluster can be turned on.
+                "full_signatures": crate::auth::signs_in_full(&Address::from(*addr)),
                 // Its K: null = it cannot hold K, "" = it holds none yet, else its K check
                 // value, which must equal ours.
                 "k_check": p.k.as_ref().map(hex::encode),
@@ -609,6 +687,10 @@ pub async fn handle_peers(State(state): State<AppState>) -> impl IntoResponse {
         "pq": {
             "require_cluster": state.config.pq.require_cluster,
             "require_consumers": state.config.pq.require_consumers,
+        },
+        "auth": {
+            "require_full_cluster": state.config.auth.require_full_cluster,
+            "require_full_consumers": state.config.auth.require_full_consumers,
         },
         "peers": peers,
         "threshold": v.threshold,

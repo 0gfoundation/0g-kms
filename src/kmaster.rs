@@ -41,23 +41,22 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
-use tonic::Request;
 use tracing::info;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::auth::recover_signer_address;
+use crate::auth::{recover_signer_address, signed_call};
 use crate::chain::get_signer_addresses;
 use crate::config::Config;
-use crate::crypto::{k_response_signing_msg, sign_request};
+use crate::crypto::k_response_signing_msg;
 use crate::dkg::{
     await_round, broadcast_round, drop_session_kem, exchange_session_kems, SessionPeer,
 };
 use crate::envelope::{open_reply, request_kem, seal_for};
 use crate::error::KmsError;
 use crate::grpc::proto::{
-    kms_cluster_client::KmsClusterClient, KGenesisRequest, KInfo, KPartialRequest, KSharesRequest,
+    kms_cluster_client::KmsClusterClient, AppRequest, KGenesisRequest, KInfo, KPartialRequest,
+    KSharesRequest,
 };
 use crate::rss::{self, Collector, SubKeys, Subset};
 use crate::seal::SealedK;
@@ -583,10 +582,8 @@ async fn start_genesis(state: &AppState, view: &View) -> Result<()> {
         state.config.tapp.app_id,
         chrono::Utc::now().timestamp()
     );
-    let ts = chrono::Utc::now().timestamp();
-    let sig = sign_request(&state.signing_key.private_key, "StartKGenesis", ts)?;
     for m in &view.others {
-        send_start_k_genesis(&m.grpc_url, &session_id, &sig, ts)
+        send_start_k_genesis(&m.grpc_url, &session_id, &state.signing_key, &state.config)
             .await
             .map_err(|e| anyhow!("participant {} would not join K genesis: {e}", m.id))?;
     }
@@ -617,11 +614,9 @@ async fn recover(state: &AppState, view: &View, check: &[u8]) -> Result<()> {
         ));
     }
 
-    let ts = chrono::Utc::now().timestamp();
-    let sig = sign_request(&state.signing_key.private_key, "GetKShares", ts)?;
     let answers: Vec<_> = asked
         .iter()
-        .map(|m| get_k_shares(&m.grpc_url, &sig, ts, &state.signing_key, &state.config))
+        .map(|m| get_k_shares(&m.grpc_url, &state.signing_key, &state.config))
         .collect::<FuturesUnordered<_>>()
         .collect()
         .await;
@@ -773,6 +768,7 @@ pub async fn collect(
     state: &AppState,
     app_id: &str,
     material: &[u8],
+    app_request: &AppRequest,
 ) -> Result<([u8; 32], Vec<u32>), KmsError> {
     let k = state.k.read().await.clone().ok_or_else(|| {
         KmsError::NotReady("this node holds no K yet (v2 keys unavailable)".into())
@@ -782,9 +778,6 @@ pub async fn collect(
     c.add(k.own_id, &rss::answer(&k.subkeys, &msg))
         .map_err(KmsError::CryptoError)?;
 
-    let ts = chrono::Utc::now().timestamp();
-    let sig = sign_request(&state.signing_key.private_key, "GetKPartial", ts)
-        .map_err(|e| KmsError::CryptoError(e.to_string()))?;
     let urls = state.peer_urls().await;
     let mut pending: FuturesUnordered<_> = urls
         .iter()
@@ -793,8 +786,7 @@ pub async fn collect(
                 url,
                 app_id,
                 material,
-                &sig,
-                ts,
+                app_request,
                 &state.signing_key,
                 &state.config,
             )
@@ -946,17 +938,6 @@ async fn client(peer_url: &str) -> Result<KmsClusterClient<Channel>> {
     Ok(KmsClusterClient::new(channel))
 }
 
-fn signed<T>(msg: T, sig: &[u8], ts: i64) -> Result<Request<T>> {
-    let mut request = Request::new(msg);
-    request
-        .metadata_mut()
-        .insert("signature", MetadataValue::try_from(hex::encode(sig))?);
-    request
-        .metadata_mut()
-        .insert("timestamp", MetadataValue::try_from(ts.to_string())?);
-    Ok(request)
-}
-
 /// The responder signed this exact ciphertext for us, and is the node at `from_id`.
 async fn verify_response(
     method: &str,
@@ -980,21 +961,22 @@ async fn get_k_partial(
     peer_url: &str,
     app_id: &str,
     material: &[u8],
-    sig: &[u8],
-    ts: i64,
+    app_request: &AppRequest,
     own: &NodeKey,
     config: &Config,
 ) -> Result<(u32, KPartial)> {
     let mut c = client(peer_url).await?;
     let (kem, offer) = request_kem(own)?;
-    let request = signed(
+    let request = signed_call(
+        own,
+        config,
+        "GetKPartial",
         KPartialRequest {
             app_id: app_id.to_string(),
             material: material.to_vec(),
             caller_kem: Some(offer),
+            app_request: Some(app_request.clone()),
         },
-        sig,
-        ts,
     )?;
     let resp = c.get_k_partial(request).await?.into_inner();
     verify_response(
@@ -1016,21 +998,16 @@ async fn get_k_partial(
     Ok((resp.from_id, unbare(&plain)?))
 }
 
-async fn get_k_shares(
-    peer_url: &str,
-    sig: &[u8],
-    ts: i64,
-    own: &NodeKey,
-    config: &Config,
-) -> Result<(u32, KShares)> {
+async fn get_k_shares(peer_url: &str, own: &NodeKey, config: &Config) -> Result<(u32, KShares)> {
     let mut c = client(peer_url).await?;
     let (kem, offer) = request_kem(own)?;
-    let request = signed(
+    let request = signed_call(
+        own,
+        config,
+        "GetKShares",
         KSharesRequest {
             caller_kem: Some(offer),
         },
-        sig,
-        ts,
     )?;
     let resp = c.get_k_shares(request).await?.into_inner();
     verify_response(
@@ -1052,17 +1029,23 @@ async fn get_k_shares(
     Ok((resp.from_id, unbare(&plain)?))
 }
 
-async fn send_start_k_genesis(peer_url: &str, session_id: &str, sig: &[u8], ts: i64) -> Result<()> {
+async fn send_start_k_genesis(
+    peer_url: &str,
+    session_id: &str,
+    own: &NodeKey,
+    config: &Config,
+) -> Result<()> {
     if peer_url.is_empty() {
         return Err(anyhow!("no known address"));
     }
     let mut c = client(peer_url).await?;
-    c.start_k_genesis(signed(
+    c.start_k_genesis(signed_call(
+        own,
+        config,
+        "StartKGenesis",
         KGenesisRequest {
             session_id: session_id.to_string(),
         },
-        sig,
-        ts,
     )?)
     .await?;
     Ok(())

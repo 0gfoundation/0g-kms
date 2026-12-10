@@ -1,3 +1,4 @@
+mod app_request;
 mod auth;
 mod chain;
 mod config;
@@ -135,6 +136,8 @@ async fn main() -> Result<()> {
         let addr = grpc_addr.parse().expect("Invalid gRPC bind address");
         info!(bind = %grpc_addr, "gRPC server starting");
         tonic::transport::Server::builder()
+            // What signature-v2 covers: the request message as received (see auth.rs).
+            .layer(auth::BodyDigestLayer)
             .add_service(grpc::service(grpc_state))
             .serve(addr)
             .await

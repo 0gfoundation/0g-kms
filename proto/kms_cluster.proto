@@ -4,13 +4,19 @@ package kms_cluster;
 
 // ─── Inter-node KMS protocol ──────────────────────────────────────────────────
 //
-// Auth is carried in gRPC metadata on every call:
-//   "signature" : recoverable secp256k1 ECDSA signature (hex, 65 bytes)
-//                 over "kms:{method}:{timestamp}"
-//   "timestamp" : Unix seconds (string), rejected if |now - timestamp| > 300
+// Auth is carried in gRPC metadata on every call (src/auth.rs):
+//   "timestamp"    : Unix seconds (string), rejected if |now - timestamp| > 300
+//   "nonce"        : random hex, new for every call
+//   "signature-v2" : recoverable secp256k1 ECDSA signature (hex, 65 bytes, keccak256 prehash)
+//                    over "kms:v2:{method}:{timestamp}:{nonce}:{sha256(request message) hex}",
+//                    the request message being its protobuf bytes exactly as sent. Accepted
+//                    once: the same signed call again is refused as a replay.
+//   "signature"    : the same over "kms:{method}:{timestamp}" only, for nodes that predate
+//                    signature-v2. Not sent under [auth] require_full_cluster, and not accepted
+//                    from a node once it has sent signature-v2, nor at all under that switch.
 //
 // Responder auth flow:
-//   1. Recover caller's public key + eth address from signature.
+//   1. Recover caller's public key + eth address from signature-v2 (or signature).
 //   2. Call getNodeList(own_app_id) on-chain; verify caller address is in the list.
 //   3. Encrypt the response to the caller: hybrid (secp256k1 ECDH + ML-KEM-768, see
 //      src/hybrid_kem.rs) when the caller's ML-KEM key is known and vouched for by its node
@@ -91,6 +97,27 @@ message DprfPartialRequest {
   string app_id   = 1;  // namespace (must match the responder's on-chain app_id)
   bytes  material = 2;   // caller-supplied derivation material (opaque to the KMS)
   KemKey caller_kem = 3; // an ML-KEM key the caller made for this request: the partial comes back hybrid-encrypted to it
+  AppRequest app_request = 4; // the /app-key request this partial serves (absent from coordinators that predate it)
+}
+
+// The /app-key request a derivation serves, as its requester signed it. A node asked for a
+// partial checks it itself, so that it answers only for keys an app asked for — not for
+// whatever (app_id, material) a coordinator names. The signed message is rebuilt from these
+// fields and the partial request's app_id and material (src/app_request.rs):
+//   scheme 2: "GetSecretResource:v2:{timestamp}:{nonce}:{version}:{material hex}:{pubkey hex}:
+//              {kem_sha256 hex}:{app_id}" (one line; EIP-191 personal_sign)
+//   scheme 1: "GetSecretResource:{timestamp}" — tapp-server < 0.12.0, which signs nothing
+//             else; refused under [auth] require_full_consumers.
+// Its signer must be one of the app's on-chain signers and pass the attestation gate. A
+// scheme-2 request is served for the first coordinator that brings it only.
+message AppRequest {
+  uint32 scheme     = 1;
+  int64  timestamp  = 2;
+  string nonce      = 3;  // scheme 2
+  uint32 version    = 4;  // scheme 2: 1 or 2 (a K answer needs 2)
+  bytes  pubkey     = 5;  // scheme 2: the secp256k1 key the answer is sealed to (65 bytes)
+  bytes  kem_sha256 = 6;  // scheme 2: sha256 of the ML-KEM key it is sealed to; empty if none
+  bytes  signature  = 7;  // 65 bytes, r ‖ s ‖ v
 }
 
 // Was google.protobuf.Empty: an empty message on the wire, so old and new nodes still
@@ -195,6 +222,7 @@ message KPartialRequest {
   string app_id     = 1;
   bytes  material   = 2;
   KemKey caller_kem = 3;  // required: the answers are sealed to it
+  AppRequest app_request = 4;  // scheme 2, version 2; absent only from coordinators that predate it
 }
 
 message KSharesRequest {

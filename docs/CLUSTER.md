@@ -78,14 +78,25 @@ each loss; don't let live shares fall to `t-1`.
   "app_id":    "0g-kms",
   "timestamp": 1730000000,
   "pubkey":    "<hex uncompressed secp256k1, 65 bytes>",
-  "signature": "<hex EIP-191 personal_sign, 65 bytes r||s||v>",
+  "nonce":     "<16 to 64 hex digits, random, new for every request>",
+  "request_signature": "<hex EIP-191 personal_sign over the whole request, 65 bytes r||s||v>",
+  "signature": "<hex EIP-191 over GetSecretResource:{timestamp}; for a KMS before request_signature>",
   "material":  "<hex, optional>",  // bound into the key alongside app_id
   "kem_pubkey":    "<hex ML-KEM-768 public key, optional>",
   "kem_signature": "<hex EIP-191 over GetSecretResourceKem:{timestamp}:{sha256(kem_pubkey) hex}>",
   "version":   2   // optional, default 1 — see below
 }
 ```
-- The signature is an **EIP-191 `personal_sign`** over `"GetSecretResource:{timestamp}"`.
+- `request_signature` is an **EIP-191 `personal_sign`** over the whole request, one line:
+  `GetSecretResource:v2:{timestamp}:{nonce}:{version}:{material hex}:{pubkey hex}:{sha256(kem_pubkey) hex, or empty}:{app_id}`
+  (`src/app_request.rs`; hex lowercase, of the decoded bytes; `app_id` last, as the one field
+  that may contain ':'). It covers `kem_pubkey`, so `kem_signature` is not needed with it. A
+  request signed this way is **taken once**: sign every request, retries included, anew.
+  Required for `version: 2`.
+- `signature` (and `kem_signature`) alone is the form before: it covers the timestamp only, so
+  whoever saw a request could change the rest of it for as long as the timestamp is accepted.
+  Still taken, and ignored when `request_signature` is present; refused under
+  `[auth] require_full_consumers` — turn that on once every consumer is tapp-server ≥ 0.12.0.
 - Response: `{ "encrypted_secret": "<hex>", "scheme": "hybrid-v1" | "ecies", "version": 1 | 2 }` — the 32-byte
   app key encrypted to the caller. With `kem_pubkey` (signed by the same key as the request)
   it is **hybrid**: secp256k1 ECDH + ML-KEM-768, combined by HKDF, sealed with AES-256-GCM
@@ -99,26 +110,52 @@ each loss; don't let live shares fall to `t-1`.
   only hybrid (a request without `kem_pubkey` gets 400), and only once the cluster holds K
   (before that: 409 "this node holds no K yet"). A KMS that predates the field ignores it and
   answers a version-1 key, so **a caller that asked for 2 must check the response's `version`**
-  (absent = 1) and refuse anything else. That field is in the clear and `version` is in no
-  signature, so the check alone stops only an honest old KMS. What proves the version is the
-  seal: a version-2 key is sealed under the context `0g-kms/app-key/v2` instead of
+  (absent = 1) and refuse anything else. That field is in the clear, and a KMS before
+  `request_signature` checks no signature over the request's, so the check alone stops only an
+  honest old KMS. What proves the version is the seal: a version-2 key is sealed under the context `0g-kms/app-key/v2` instead of
   `0g-kms/app-key`, so a caller that asked for 2 opens the answer under that context, and a
   version-1 key passed off as version 2 by someone on the path does not open.
 
 Reference client: `cargo run --example dprf_client -- <node_url> <app_id> <material_hex> <priv_hex>`
 (uses the server's own `src/hybrid_kem.rs` and `ecies` so the response decrypts correctly; it
-offers an ML-KEM key unless `DPRF_CLIENT_ECIES=1`).
+offers an ML-KEM key unless `DPRF_CLIENT_ECIES=1`, and signs the whole request unless
+`DPRF_CLIENT_OLD_SIGNATURE=1`). `examples/auth_probe.rs` sends, with a node's key, what a node
+key in the wrong hands could: replays, altered bodies, partial requests for keys no app asked
+for — and prints what the node refused.
 
 ## 5. Authentication
 
 **Client → `/app-key`:** the request signature is recovered to an address, which must be in
 the on-chain `getNodeList(app_id)` signer list; `timestamp` must be within
-`timestamp_tolerance_secs` (±300s). The reply is encrypted to the caller (§4).
+`timestamp_tolerance_secs` (±300s); a request signed in full is taken once. The reply is
+encrypted to the caller (§4).
 
-**Node → node (all gRPC RPCs):** every call carries metadata `signature` + `timestamp`, where
-`signature` is a recoverable secp256k1 signature over `"kms:{method}:{timestamp}"`. The
-responder recovers the caller's address, checks the timestamp window, and verifies the caller
-is in the on-chain nodeList. Payloads (partials, shares, DKG round-1 p2p) are encrypted to the
+**The app's request reaches every node it is derived on.** The coordinator forwards the signed
+request with each partial request (`DprfPartialRequest.app_request`,
+`KPartialRequest.app_request`), and a node answers only after checking it itself: within the
+timestamp window, signed by a signer of that `app_id` on chain who passes the attestation gate,
+for this `material` — and, for a K answer, for a version-2 key. Before, a node answered any
+registered node for any `(app_id, material)`, so one node's key — or a node taken over — could
+collect partials for every key of every app, threshold or not. Now a node can see only the keys
+it coordinates. Since every node asked sees the request, a node serves it for the **first
+coordinator that brings it** only (the coordinator records itself on taking it), so a node
+asked to answer for a request cannot coordinate the same request again; it could only race the
+real coordinator to the other nodes. Removing what the coordinator sees as well would take the
+consumer combining the partials itself.
+
+**Node → node (all gRPC RPCs):** every call carries metadata `timestamp`, `nonce` and
+`signature-v2`, a recoverable secp256k1 signature over
+`"kms:v2:{method}:{timestamp}:{nonce}:{sha256(request message) hex}"` — the request message as
+its protobuf bytes, exactly as sent; the responder hashes what it received
+(`auth::BodyDigestLayer`), so a field only a later build knows stays covered rather than
+breaking the check. A call signed this way is taken once. Nodes also send `signature`, over
+`"kms:{method}:{timestamp}"` only, for peers that predate `signature-v2` — which can be lifted
+onto any other call of the method within the timestamp window, changing the gossiped
+addresses, a DKG message, or the app and material of a partial request. It is refused from a
+node once that node has signed in full to this one (until this one restarts), and from every
+node under `[auth] require_full_cluster`, which also stops sending it: turn it on once
+`/peers` shows `full_signatures: true` for every peer. The responder recovers the caller's
+address, checks the timestamp window, and verifies the caller is in the on-chain nodeList. Payloads (partials, shares, DKG round-1 p2p) are encrypted to the
 recipient — hybrid (secp256k1 + ML-KEM-768) when its ML-KEM key is known, ECIES otherwise. A
 node vouches for an ML-KEM key with a signature by its node key over
 `"kms-kem:v1:" ‖ eth_addr ‖ u64be(signed_at) ‖ SHA-256(key)`; a key whose signature does not
@@ -132,8 +169,8 @@ round 0: each participant announces a fresh ML-KEM key for that session alone, s
 and its round-1 shares are sealed to that key, which it drops once round 1 is in. The
 standing ML-KEM key each node gossips (`NodeInfo.kem`) seals nothing: it says the node speaks
 hybrid, so peers wait for its round 0, and it is the fallback key for a request that offers
-none — which `require_cluster` refuses, since the request signature does not cover the body
-and whoever could alter a request could strip its key. Identity is anchored on the on-chain
+none — which `require_cluster` refuses, since a request signed the old way does not cover its
+body and whoever could alter it could strip its key. Identity is anchored on the on-chain
 nodeList — no shared secrets.
 
 **Post-quantum.** ECIES to a secp256k1 key alone can be recorded now and opened once a quantum

@@ -29,7 +29,7 @@ use gennaro_dkg::{
 use prost::Message;
 
 use crate::auth::eth_address_from_pubkey;
-use crate::crypto::{sign_request, DkgGroup, DkgScalar};
+use crate::crypto::{DkgGroup, DkgScalar};
 use crate::envelope::{seal_for, session_kem, verified_session_kem, CONTEXT_KMS_DKG_P2P};
 use crate::grpc::proto::KemKey;
 use crate::grpc::send_dkg_round;
@@ -109,17 +109,23 @@ pub(crate) async fn broadcast_round(
     p2p_per_peer: &HashMap<u32, Vec<u8>>,
     peers: &[SessionPeer],
 ) -> Result<()> {
-    let ts = chrono::Utc::now().timestamp();
-    let sig = sign_request(&state.signing_key.private_key, "DkgRound", ts)?;
     let sends = peers.iter().map(|peer| {
         let p2p = p2p_per_peer.get(&peer.id).cloned().unwrap_or_default();
         let bcast = broadcast.clone();
-        let sig = sig.clone();
         let sid = session_id.to_string();
         let url = peer.grpc_url.clone();
         async move {
-            if let Err(e) =
-                send_dkg_round(&url, &sid, round, own_id, bcast, p2p, &sig, ts).await
+            if let Err(e) = send_dkg_round(
+                &url,
+                &sid,
+                round,
+                own_id,
+                bcast,
+                p2p,
+                &state.signing_key,
+                &state.config,
+            )
+            .await
             {
                 tracing::warn!(peer = %url, round, error = %e, "dkg round send failed");
             }

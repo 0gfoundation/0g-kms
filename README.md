@@ -112,9 +112,9 @@ fresh genesis.
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `POST /app-key` | EIP-191 by a signer of the **requested** `app_id` | derive; response encrypted to the caller — hybrid (secp256k1 + ML-KEM-768) when it offers an ML-KEM key, else ECIES (docs/CLUSTER.md §4). `"version": 2` asks for a version-2 key (hybrid only); the response says which `version` it is |
-| `POST /refresh` | EIP-191 by the **app owner** (`Refresh:{ts}`) | proactive share rotation (needs all members healthy, single epoch) |
-| `GET /peers` | — | cluster view: `cluster_epoch`, `own_id`, `group_pubkey`, `leading_holders`, `recovery_threshold`; per peer `pq` (hybrid-capable) and `k_check`, own `kem_pubkey_sha256` / `root_secret` / `k_capable` / `k_check`, and the `[pq]` settings |
+| `POST /app-key` | EIP-191 by a signer of the **requested** `app_id`, over the whole request (`request_signature`; taken once) | derive; every node asked for a partial checks the signed request too; response encrypted to the caller — hybrid (secp256k1 + ML-KEM-768) when it offers an ML-KEM key, else ECIES (docs/CLUSTER.md §4). `"version": 2` asks for a version-2 key (hybrid only); the response says which `version` it is |
+| `POST /refresh` | EIP-191 by the **app owner** (`Refresh:{ts}`; taken once) | proactive share rotation (needs all members healthy, single epoch) |
+| `GET /peers` | — | cluster view: `cluster_epoch`, `own_id`, `group_pubkey`, `leading_holders`, `recovery_threshold`; per peer `pq` (hybrid-capable), `full_signatures` and `k_check`, own `kem_pubkey_sha256` / `root_secret` / `k_capable` / `k_check`, and the `[pq]` and `[auth]` settings |
 | `GET /sealed-share` | — | latest sealed blob (ciphertext; for restart re-injection) |
 | `GET /health` | — | liveness — the process is serving. Says nothing about cluster state |
 | `GET /ready` | — | 200 only when this node holds a share and knows the group pubkey; 503 otherwise |

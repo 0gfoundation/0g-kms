@@ -10,6 +10,10 @@
 //! Usage:
 //!   cargo run --example dprf_client -- <node_http_url> <app_id> <material_hex> <privkey_hex>
 //!
+//! It signs the whole request (`request_signature`, 0g-kms app_request::message_v2) and, for a
+//! KMS that predates that, the timestamp alone (`signature`), as tapp-server >= 0.12.0 does.
+//! With DPRF_CLIENT_OLD_SIGNATURE=1 it signs the timestamp alone, as a tapp-server < 0.12.0.
+//! With DPRF_CLIENT_SAVE=<path> it also writes the request it sent to <path>, to replay it.
 //! With DPRF_CLIENT_ECIES=1 it offers no ML-KEM key, as a tapp-server < 0.12.0 would.
 //! With DPRF_CLIENT_VERSION=2 it asks for a version-2 key (both masters, see the README), and
 //! refuses an answer that is not one — a KMS that predates versions answers 1 regardless.
@@ -57,6 +61,7 @@ fn main() -> Result<()> {
         "signature": hex::encode(&sig_bytes),
         "material": material_hex,
     });
+    let material = hex::decode(&material_hex)?;
     // An ML-KEM key for a hybrid answer, vouched for by the request key over
     // "GetSecretResourceKem:{ts}:{sha256(key) hex}" (0g-kms envelope::consumer_kem_message).
     let kem = (std::env::var("DPRF_CLIENT_ECIES").as_deref() != Ok("1"))
@@ -75,6 +80,26 @@ fn main() -> Result<()> {
         .unwrap_or(1);
     if version != 1 {
         body["version"] = version.into();
+    }
+
+    // The whole request, signed: every field the answer depends on, and a nonce so that no two
+    // requests sign the same text (0g-kms app_request::message_v2).
+    if std::env::var("DPRF_CLIENT_OLD_SIGNATURE").as_deref() != Ok("1") {
+        let nonce = hex::encode(rand::random::<[u8; 16]>());
+        let kem_sha256 = kem
+            .as_ref()
+            .map(|k| hex::encode(hybrid_kem::kem_public_key_digest(k.public_key())))
+            .unwrap_or_default();
+        let message = format!(
+            "GetSecretResource:v2:{ts}:{nonce}:{version}:{}:{}:{kem_sha256}:{app_id}",
+            hex::encode(&material),
+            hex::encode(&pubkey),
+        );
+        body["nonce"] = nonce.into();
+        body["request_signature"] = hex::encode(eip191(&sk, &message)?).into();
+    }
+    if let Ok(path) = std::env::var("DPRF_CLIENT_SAVE") {
+        std::fs::write(path, serde_json::to_vec(&body)?)?;
     }
 
     let resp = reqwest::blocking::Client::new().post(&url).json(&body).send()?;
