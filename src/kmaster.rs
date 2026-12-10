@@ -724,7 +724,7 @@ pub async fn collect(
     material: &[u8],
 ) -> Result<([u8; 32], Vec<u32>), KmsError> {
     let k = state.k.read().await.clone().ok_or_else(|| {
-        KmsError::ConfigError("this node holds no K yet (v2 keys unavailable)".into())
+        KmsError::NotReady("this node holds no K yet (v2 keys unavailable)".into())
     })?;
     let msg = rss::derive_message(app_id, material);
     let mut c = Collector::new(k.n, k.t).map_err(KmsError::CryptoError)?;

@@ -97,7 +97,7 @@ each loss; don't let live shares fall to `t-1`.
   the BLS master and the symmetric master K (§7), `HKDF(v1 key ‖ F_K(app_id, material))` — the
   one a quantum computer cannot recompute from the public `group_pubkey`. Version 2 is answered
   only hybrid (a request without `kem_pubkey` gets 400), and only once the cluster holds K
-  (before that: "this node holds no K yet"). A KMS that predates the field ignores it and
+  (before that: 409 "this node holds no K yet"). A KMS that predates the field ignores it and
   answers a version-1 key, so **a caller that asked for 2 must check the response's `version`**
   (absent = 1) and refuse anything else. That field is in the clear and `version` is in no
   signature, so the check alone stops only an honest old KMS. What proves the version is the
