@@ -113,20 +113,26 @@ recover to its node is ignored. A node asking for something — a partial, its s
 fresh ML-KEM key for that request and sends it along (`DprfPartialRequest.caller_kem`,
 `ShardRequest.caller_kem`); the answer is sealed to it and the key is dropped once that is
 open, so a node key taken later cannot open answers recorded earlier. A DKG round-1 share is
-pushed to a node that did not ask, so it goes to the node's standing ML-KEM key, which the
-node gossips (`NodeInfo.kem`). Identity is anchored on the on-chain nodeList — no shared
-secrets.
+pushed to a node that did not ask, so every DKG, reshare and refresh session starts with a
+round 0: each participant announces a fresh ML-KEM key for that session alone, signed over
+`"kms-kem-session:v1:" ‖ eth_addr ‖ u64be(signed_at) ‖ u32be(len) ‖ session_id ‖ SHA-256(key)`,
+and its round-1 shares are sealed to that key, which it drops once round 1 is in. The
+standing ML-KEM key each node gossips (`NodeInfo.kem`) seals nothing: it says the node speaks
+hybrid, so peers wait for its round 0, and it is the fallback key for a request that offers
+none — which `require_cluster` refuses, since the request signature does not cover the body
+and whoever could alter a request could strip its key. Identity is anchored on the on-chain
+nodeList — no shared secrets.
 
 **Post-quantum.** ECIES to a secp256k1 key alone can be recorded now and opened once a quantum
 computer recovers that key from its (public) public key; hybrid needs ML-KEM broken as well.
 Rolled out node by node: an older node gets ECIES, and `/peers` shows each peer's `pq`. Once
 all are upgraded, `[pq] require_cluster = true` refuses the fallback (and the ECIES sealed
 share); once every consuming tapp-server is ≥ 0.12.0, `[pq] require_consumers = true` refuses
-requests without an ML-KEM key. Not covered: the master itself — a BLS12-381 scalar whose
-`group_pubkey` is public, from which a quantum computer computes it. Nor, yet, the DKG
-round-1 shares: the standing key they go to lasts until the node's VM reboots, so an attacker
-who records cluster traffic and later takes a node gets, besides its current share, the
-shares it was dealt in every refresh since that boot.
+requests without an ML-KEM key. A node that speaks hybrid expects a round 0 from every peer
+that gossips an ML-KEM key, so it cannot share a session with a build of 0g-kms#19 without
+round 0, which gossips a key but announces none: ship the two together. Not
+covered: the master itself — a BLS12-381 scalar whose `group_pubkey` is public, from which a
+quantum computer computes it.
 
 ## 6. Refresh (proactive resharing)
 

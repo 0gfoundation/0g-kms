@@ -80,6 +80,10 @@ pub struct ShardState {
 pub struct DkgSession {
     pub rounds: HashMap<u32, HashMap<u32, (Vec<u8>, Vec<u8>)>>,
     pub notify: Arc<tokio::sync::Notify>,
+    /// The ML-KEM key pair this node announced for the session (round 0), which round-1
+    /// shares are sealed to. Set by the driver before it announces the key, dropped once
+    /// round 1 is in or the session ends.
+    pub kem: Option<Arc<crate::hybrid_kem::KemKeyPair>>,
 }
 
 impl DkgSession {

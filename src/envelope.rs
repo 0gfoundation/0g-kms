@@ -16,11 +16,14 @@
 //! which the peer table only ever takes from the peer's own signature or checks against its
 //! address — and `require_cluster` closes that.
 //!
-//! A node that asks for a secret — a partial, its share — does not offer its standing key: it
-//! makes a fresh one for that one request ([`request_kem`]) and drops it once the answer is
-//! open. Whoever takes the node's standing key later then still cannot open the answers it was
-//! sent before. Only a secret pushed to a node that did not ask — a DKG round-1 share — goes
-//! to the standing key, since the sender has no request to find a fresh one in.
+//! No secret goes to a node's standing key any more. A node that asks for a secret — a
+//! partial, its share — makes a fresh key for that one request ([`request_kem`]) and drops it
+//! once the answer is open. A DKG round-1 share is pushed, not asked for, so each participant
+//! announces a fresh key for the session before round 1 ([`session_kem`], checked with
+//! [`verified_session_kem`]) and drops it once round 1 is in. Whoever takes a node later then
+//! cannot open what it was sent before. The standing key is left to say that the node speaks
+//! hybrid, and as the key to answer a request that offers none — which `require_cluster`
+//! refuses.
 //!
 //! Every message is sealed under a context naming what it is (`hybrid_kem::CONTEXT_*`), so
 //! one kind cannot be passed off as another.
@@ -104,8 +107,9 @@ fn kem_key_message(eth_addr: &[u8; 20], signed_at: u64, kem_public_key: &[u8]) -
     m
 }
 
-/// This node's standing ML-KEM key, signed now with its node key: what it gossips, for a
-/// DKG round-1 share pushed to it.
+/// This node's standing ML-KEM key, signed now with its node key: what it gossips, to say it
+/// speaks hybrid. Nothing is sealed to it but the answer to a request that offers no key of
+/// its own, and `require_cluster` refuses that.
 pub fn own_kem_key(node: &NodeKey) -> Result<KemKey, KmsError> {
     signed_kem_key(node, &node.kem)
 }
@@ -116,6 +120,74 @@ pub fn request_kem(node: &NodeKey) -> Result<(KemKeyPair, KemKey), KmsError> {
     let pair = KemKeyPair::generate();
     let offer = signed_kem_key(node, &pair)?;
     Ok((pair, offer))
+}
+
+/// What a node signs for the ML-KEM key it announces for one DKG or reshare session. Its own
+/// tag, so a session key cannot be passed off as a standing or request key, nor the other
+/// way round, and the session id, so it is good for that session only.
+fn session_kem_message(
+    eth_addr: &[u8; 20],
+    session_id: &str,
+    signed_at: u64,
+    kem_public_key: &[u8],
+) -> Vec<u8> {
+    let mut m = Vec::with_capacity(19 + 20 + 8 + 4 + session_id.len() + 32);
+    m.extend_from_slice(b"kms-kem-session:v1:");
+    m.extend_from_slice(eth_addr);
+    m.extend_from_slice(&signed_at.to_be_bytes());
+    m.extend_from_slice(&(session_id.len() as u32).to_be_bytes());
+    m.extend_from_slice(session_id.as_bytes());
+    m.extend_from_slice(&hybrid_kem::kem_public_key_digest(kem_public_key));
+    m
+}
+
+/// A fresh ML-KEM key pair for one DKG or reshare session, and the signed [`KemKey`] that
+/// announces it in round 0. Round-1 shares come sealed to it; drop the pair once they are
+/// open.
+pub fn session_kem(node: &NodeKey, session_id: &str) -> Result<(KemKeyPair, KemKey), KmsError> {
+    let pair = KemKeyPair::generate();
+    let public_key = pair.public_key().to_vec();
+    let signed_at = chrono::Utc::now().timestamp().max(0) as u64;
+    let signature = sign_bytes(
+        &node.private_key,
+        &session_kem_message(&node.eth_address, session_id, signed_at, &public_key),
+    )
+    .map_err(|e| KmsError::CryptoError(format!("signing a session ML-KEM key: {e}")))?;
+    Ok((
+        pair,
+        KemKey {
+            public_key,
+            signature,
+            signed_at,
+        },
+    ))
+}
+
+/// The public key a peer announced for `session_id`, if the node at `eth_addr` signed it for
+/// this session and within `tolerance_secs` of `now`. The time bound keeps an announcement
+/// recorded in an earlier attempt at the same session from being replayed into a later one.
+pub fn verified_session_kem(
+    eth_addr: &[u8; 20],
+    session_id: &str,
+    kem: &KemKey,
+    now: i64,
+    tolerance_secs: i64,
+) -> Result<Vec<u8>, String> {
+    if kem.public_key.len() != KEM_PUBLIC_KEY_LEN {
+        return Err(format!("ML-KEM key of {} bytes", kem.public_key.len()));
+    }
+    if (now - kem.signed_at as i64).abs() > tolerance_secs {
+        return Err(format!("signed at {}, now {}", kem.signed_at, now));
+    }
+    let signer = recover_signer_address(
+        &session_kem_message(eth_addr, session_id, kem.signed_at, &kem.public_key),
+        &kem.signature,
+    )
+    .map_err(|e| format!("bad signature: {e}"))?;
+    if signer.0 != *eth_addr {
+        return Err(format!("signed by {signer:?}"));
+    }
+    Ok(kem.public_key.clone())
 }
 
 fn signed_kem_key(node: &NodeKey, kem: &KemKeyPair) -> Result<KemKey, KmsError> {
@@ -314,6 +386,62 @@ mod tests {
             b"p"
         );
         assert!(open_reply(&alice, &pair, true, CONTEXT_KMS_PARTIAL, &old).is_err());
+    }
+
+    #[test]
+    fn a_session_key_is_good_for_its_session_and_node_only() {
+        let alice = node(7);
+        let mallory = node(9);
+        let now = chrono::Utc::now().timestamp();
+        let sid = "reshare:0g-kms:4:ab";
+        let (pair, offer) = session_kem(&alice, sid).unwrap();
+        let ok = |addr: &[u8; 20], sid: &str, k: &KemKey, at: i64| {
+            verified_session_kem(addr, sid, k, at, 300).is_ok()
+        };
+        assert_eq!(
+            verified_session_kem(&alice.eth_address, sid, &offer, now, 300).unwrap(),
+            pair.public_key()
+        );
+        // Fresh each session, and never the standing key.
+        assert_ne!(offer.public_key, alice.kem.public_key());
+        assert_ne!(
+            session_kem(&alice, sid).unwrap().1.public_key,
+            offer.public_key
+        );
+        // Not for another session, nor as another node's, nor long after it was signed.
+        assert!(!ok(&alice.eth_address, "reshare:0g-kms:5:ab", &offer, now));
+        assert!(!ok(&mallory.eth_address, sid, &offer, now));
+        assert!(!ok(&alice.eth_address, sid, &offer, now + 301));
+        // Nor with the key or the time changed.
+        let swapped = KemKey {
+            public_key: mallory.kem.public_key().to_vec(),
+            ..offer.clone()
+        };
+        assert!(!ok(&alice.eth_address, sid, &swapped, now));
+        let redated = KemKey {
+            signed_at: offer.signed_at + 1,
+            ..offer.clone()
+        };
+        assert!(!ok(&alice.eth_address, sid, &redated, now));
+        // A standing or request key, signed under the other tag, is not a session key.
+        let standing = own_kem_key(&alice).unwrap();
+        assert!(!ok(&alice.eth_address, sid, &standing, now));
+        assert_eq!(verified_kem_key(&alice.eth_address, Some(&offer)), None);
+
+        // A share sealed to it opens with the session pair only.
+        let blob = seal_for(
+            &ec_public(&alice),
+            Some(&offer.public_key),
+            true,
+            CONTEXT_KMS_DKG_P2P,
+            b"share",
+        )
+        .unwrap();
+        assert_eq!(
+            open_reply(&alice, &pair, true, CONTEXT_KMS_DKG_P2P, &blob).unwrap(),
+            b"share"
+        );
+        assert!(open_own(&alice, true, CONTEXT_KMS_DKG_P2P, &blob).is_err());
     }
 
     fn key_at(signed_at: u64) -> KemKey {

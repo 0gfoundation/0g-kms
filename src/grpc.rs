@@ -261,16 +261,27 @@ impl KmsCluster for KmsClusterService {
         let p2p = if msg.p2p.is_empty() {
             Vec::new()
         } else {
-            open_own(
-                &self.state.signing_key,
-                self.state.config.pq.require_cluster,
-                CONTEXT_KMS_DKG_P2P,
-                &msg.p2p,
-            )
-                .map_err(|e| {
-                    tracing::error!(error = %e, "dkg p2p decrypt failed");
-                    Status::internal("p2p decrypt failed")
-                })?
+            // A round-1 share is sealed to the key this node announced for the session in
+            // round 0. With no such key — this node is not in the session yet — it can only
+            // be ECIES from a peer that predates ML-KEM keys, which `open_own` takes unless
+            // [pq] require_cluster refuses it.
+            let session_kem = self
+                .state
+                .dkg_sessions
+                .read()
+                .await
+                .get(&msg.session_id)
+                .and_then(|s| s.kem.clone());
+            let require_pq = self.state.config.pq.require_cluster;
+            let node = &self.state.signing_key;
+            match session_kem {
+                Some(kem) => open_reply(node, &kem, require_pq, CONTEXT_KMS_DKG_P2P, &msg.p2p),
+                None => open_own(node, require_pq, CONTEXT_KMS_DKG_P2P, &msg.p2p),
+            }
+            .map_err(|e| {
+                tracing::error!(session = %msg.session_id, from = msg.from_index, error = %e, "dkg p2p decrypt failed");
+                Status::internal("p2p decrypt failed")
+            })?
         };
 
         self.state
@@ -324,10 +335,19 @@ impl KmsCluster for KmsClusterService {
 
 impl KmsClusterService {
     /// The caller's ML-KEM key: the one its request carries, signed by the caller — else the
-    /// one gossip taught us. `None` for a caller that has none (it predates them).
+    /// standing key gossip taught us. `None` for a caller that has none (it predates them).
+    ///
+    /// The standing key only while `[pq] require_cluster` is off. The request signature does
+    /// not cover the body, so whoever can alter a request can strip its key; answered to the
+    /// standing key, the answer would open for whoever takes that node later. Under
+    /// `require_cluster` every node sends a key with each request, and one without gets
+    /// `None` here, which `seal_for` then refuses.
     async fn caller_kem(&self, caller: &[u8; 20], in_request: Option<&KemKey>) -> Option<Vec<u8>> {
         if let Some(k) = verified_kem_key(caller, in_request) {
             return Some(k.public_key);
+        }
+        if self.state.config.pq.require_cluster {
+            return None;
         }
         self.state
             .peer_table
