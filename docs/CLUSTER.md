@@ -194,12 +194,18 @@ answers for a fixed check message; every holder of a sub-key must report the sam
 and the answers combine into the **K check value**, which identifies K the way `group_pubkey`
 identifies the BLS master. Logs `K genesis complete … k_check=…` on every node. A K-round
 message must come from the node at its `from_index`. A node that holds K never joins a genesis.
+A node asked to join waits up to 30 s for gossip to show it every participant (logging `K
+genesis: waiting for gossip…`): participant 1 started on its own view, and a node that came up
+moments later may not have heard from all the others yet.
 
-**Recovery.** A node with no K, among live nodes that hold one, asks them (`GetKShares`): each
-sends the caller's sub-keys it holds too, with the commitments to all of them. The commitments
-must be the same from everyone, each sub-key must match its commitment, and together they must
-be all of the caller's. Needs `t` live holders, like recovering a BLS share. Logs
-`K recovery complete`.
+**Recovery.** A node with no K, once a live node gossips holding one, asks every live member
+(`GetKShares`) — not only those whose K has reached it by gossip, since a peer's K travels only
+in that peer's own push and right after a restart most have not pushed yet. Each holder sends
+the caller's sub-keys it holds too, with the commitments to all of them; a member without K
+says so and is skipped. Every answer must be for the K being recovered (another K stops the
+recovery), the commitments must be the same from everyone, each sub-key must match its
+commitment, and together they must be all of the caller's. Needs `t` live holders, like
+recovering a BLS share. Logs `K recovery complete`.
 
 **Persistence.** K rides in the sealed share (record version 2), only in the symmetric envelope;
 a restart that reloads the share reloads K (`reloaded K from the sealed record`). A node whose

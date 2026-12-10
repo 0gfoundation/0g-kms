@@ -77,6 +77,10 @@ pub const CONTEXT_KMS_K_P2P: &[u8] = b"0g-kms/k-p2p";
 pub const CONTEXT_KMS_APP_KEY_V2: &[u8] = b"0g-kms/app-key/v2";
 
 const K_ROUND_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a node asked to join a K genesis waits for gossip to show it every participant.
+/// The node that started it saw all of them; one that started moments later may not have yet.
+/// Well inside `K_ROUND_TIMEOUT`, which is how long the others wait for it in round 0.
+const K_DISCOVERY_WAIT: Duration = Duration::from_secs(30);
 const K_GENESIS_PREFIX: &str = "k-genesis:";
 const V2_SALT: &[u8] = b"0g-kms/app-key/v2";
 
@@ -283,6 +287,23 @@ impl View {
         out
     }
 
+    /// Who to ask for this node's sub-keys when recovering K: every live member gossip has
+    /// shown, whether or not its K has reached this node yet (see `recover`).
+    fn askable(&self) -> Vec<&Member> {
+        self.others
+            .iter()
+            .filter(|m| m.live && !m.grpc_url.is_empty())
+            .collect()
+    }
+
+    /// The first of `participant`'s sub-keys none of `asked` would hold, if any.
+    fn uncovered(asked: &[&Member], n: u32, t: u32, participant: u32) -> Option<Subset> {
+        rss::held_by(n, t, participant)
+            .ok()?
+            .into_iter()
+            .find(|s| !asked.iter().any(|m| rss::holds(m.id, *s)))
+    }
+
     /// Every other member is live, speaks hybrid, can hold K and holds none.
     fn ready_for_genesis(&self) -> bool {
         self.others.iter().all(|m| {
@@ -370,7 +391,7 @@ pub async fn run_genesis(state: &AppState, session_id: &str) -> Result<()> {
     );
     let own_id = participant_id(&state.config, &state.signing_key.eth_address).await?;
     let ids: Vec<u32> = (1..=n).collect();
-    let peers = crate::init::resolve_peers(state, &ids, own_id).await?;
+    let peers = discovered_peers(state, &ids, own_id).await?;
     info!(session = %session_id, own_id, n, t, "K genesis session starting");
 
     let result = genesis_rounds(state, session_id, own_id, &peers, n, t).await;
@@ -382,6 +403,26 @@ pub async fn run_genesis(state: &AppState, session_id: &str) -> Result<()> {
     store(state, k).await;
     info!(own_id, k_check = %hex::encode(check), "K genesis complete — sub-keys stored");
     Ok(())
+}
+
+/// Every participant but this node, once gossip has shown each of them: waits up to
+/// `K_DISCOVERY_WAIT` rather than failing a genesis another node started on a fuller view.
+async fn discovered_peers(state: &AppState, ids: &[u32], own_id: u32) -> Result<Vec<SessionPeer>> {
+    let deadline = tokio::time::Instant::now() + K_DISCOVERY_WAIT;
+    let mut said = false;
+    loop {
+        match crate::init::resolve_peers(state, ids, own_id).await {
+            Ok(peers) => return Ok(peers),
+            Err(e) if tokio::time::Instant::now() < deadline => {
+                if !said {
+                    info!(error = %e, "K genesis: waiting for gossip to show every participant");
+                    said = true;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 async fn round(
@@ -555,29 +596,32 @@ async fn start_genesis(state: &AppState, view: &View) -> Result<()> {
 
 // ─── Recovery ─────────────────────────────────────────────────────────────────
 
-/// Get this node's sub-keys back from the live holders of K `check`.
-async fn recover(state: &AppState, view: &View, check: &[u8], holders: &[&Member]) -> Result<()> {
+/// Get this node's sub-keys back for K `check`, which at least one live member gossips.
+///
+/// Asks every live member, not only those gossiping K: a peer's K reaches this node only by
+/// that peer's own push, so right after a restart most holders are not known as such yet, and
+/// waiting for them cost a watchdog round. Each answer is held to `check` and to the
+/// commitments, so asking more members trusts no one more; one answering another K stops it.
+async fn recover(state: &AppState, view: &View, check: &[u8]) -> Result<()> {
     let (n, t) = (
         state.config.cluster.total_nodes,
         state.config.cluster.threshold,
     );
     let own_id = view.own_id;
     let mine = rss::held_by(n, t, own_id).map_err(|e| anyhow!(e))?;
-    if let Some(s) = mine
-        .iter()
-        .find(|s| !holders.iter().any(|h| rss::holds(h.id, **s)))
-    {
+    let asked = view.askable();
+    if let Some(s) = View::uncovered(&asked, n, t, own_id) {
         return Err(anyhow!(
-            "cannot recover K yet: no live node holds sub-key {s:#x} ({} live holders, need {t})",
-            holders.len()
+            "cannot recover K yet: no live node would hold sub-key {s:#x} ({} live, need {t})",
+            asked.len()
         ));
     }
 
     let ts = chrono::Utc::now().timestamp();
     let sig = sign_request(&state.signing_key.private_key, "GetKShares", ts)?;
-    let answers: Vec<_> = holders
+    let answers: Vec<_> = asked
         .iter()
-        .map(|h| get_k_shares(&h.grpc_url, &sig, ts, &state.signing_key, &state.config))
+        .map(|m| get_k_shares(&m.grpc_url, &sig, ts, &state.signing_key, &state.config))
         .collect::<FuturesUnordered<_>>()
         .collect()
         .await;
@@ -588,7 +632,8 @@ async fn recover(state: &AppState, view: &View, check: &[u8], holders: &[&Member
         let (from, p) = match answer {
             Ok(a) => a,
             Err(e) => {
-                tracing::warn!(error = %e, "K recovery: a holder did not answer");
+                // A member that holds no K (yet) says so; one that is down does not answer.
+                tracing::debug!(error = %e, "K recovery: a member gave no sub-keys");
                 continue;
             }
         };
@@ -601,7 +646,8 @@ async fn recover(state: &AppState, view: &View, check: &[u8], holders: &[&Member
         }
         if p.check[..] != *check {
             return Err(anyhow!(
-                "participant {from} answered for another K than it gossips"
+                "participant {from} holds another K than the one being recovered: not \
+                 recovering from either"
             ));
         }
         let theirs: BTreeMap<Subset, [u8; 32]> = p.commitments.iter().copied().collect();
@@ -629,6 +675,11 @@ async fn recover(state: &AppState, view: &View, check: &[u8], holders: &[&Member
         }
     }
     let commitments = commitments.ok_or_else(|| anyhow!("no holder of K answered"))?;
+    if let Some(s) = mine.iter().find(|s| !subkeys.0.contains_key(s)) {
+        return Err(anyhow!(
+            "cannot recover K yet: no holder of sub-key {s:#x} answered"
+        ));
+    }
     let mut fixed = [0u8; 32];
     fixed.copy_from_slice(check);
     let k = KState {
@@ -703,7 +754,7 @@ async fn tick(state: &AppState) -> Result<()> {
             holders.len()
         )),
         None => match holders.iter().next() {
-            Some((check, who)) => recover(state, &view, check, who).await,
+            Some((check, _)) => recover(state, &view, check).await,
             None if view.own_id == 1 && view.ready_for_genesis() => {
                 start_genesis(state, &view).await
             }
@@ -1090,6 +1141,43 @@ mod tests {
         let mut missing = k.to_sealed();
         missing.subkeys.pop();
         assert!(KState::from_sealed(&missing).is_err(), "a sub-key missing");
+    }
+
+    fn member(id: u32, live: bool, k: Option<Vec<u8>>) -> Member {
+        Member {
+            id,
+            grpc_url: format!("http://kms{id}:9092"),
+            live,
+            has_pubkey: true,
+            speaks_hybrid: true,
+            k,
+        }
+    }
+
+    #[test]
+    fn recovery_asks_live_members_whose_k_has_not_reached_this_node() {
+        // n=3, t=2, node 1 lost K. Right after its restart only node 2's K has reached it by
+        // gossip; node 3 holds K too, but has not pushed to node 1 yet. Node 1's sub-keys are
+        // {2} (held by 1 and 3) and {3} (held by 1 and 2): asking node 2 alone misses {2}.
+        let view = View {
+            own_id: 1,
+            others: vec![member(2, true, Some(vec![7; 32])), member(3, true, None)],
+        };
+        assert_eq!(view.live_holders().values().next().unwrap().len(), 1);
+        let asked = view.askable();
+        assert_eq!(asked.iter().map(|m| m.id).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(View::uncovered(&asked, 3, 2, 1), None);
+        // Before: only the gossiping holder was asked, and the recovery could not start.
+        let gossiping: Vec<&Member> = view.live_holders().into_values().next().unwrap();
+        assert!(View::uncovered(&gossiping, 3, 2, 1).is_some());
+
+        // A member that is down, or not yet discovered at all, is not asked.
+        let view = View {
+            own_id: 1,
+            others: vec![member(2, true, Some(vec![7; 32])), member(3, false, None)],
+        };
+        assert_eq!(view.askable().len(), 1);
+        assert!(View::uncovered(&view.askable(), 3, 2, 1).is_some());
     }
 
     #[test]
