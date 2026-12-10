@@ -324,7 +324,11 @@ async fn assemble_participants(state: &AppState) -> Result<Option<Membership>> {
 /// Resolve an explicit set of participant ids to `SessionPeer`s via nodeList + peer_table
 /// (excluding self and id 0). Used by the reshare dealer, whose session membership is the
 /// exact `{dealers} ∪ {recovering}` set from the request — not the full committee.
-async fn resolve_peers(state: &AppState, ids: &[u32], own_id: u32) -> Result<Vec<SessionPeer>> {
+pub(crate) async fn resolve_peers(
+    state: &AppState,
+    ids: &[u32],
+    own_id: u32,
+) -> Result<Vec<SessionPeer>> {
     let node_list = get_signer_addresses(
         &state.config.chain.rpc_url,
         &state.config.chain.contract_address,
@@ -406,8 +410,11 @@ async fn store_share(state: &AppState, shard: ShardState, group_pubkey: Vec<u8>)
 /// Seal `rec` for this node and publish it on every restart channel: the log line and
 /// GET /sealed-share (pipeline capture → env re-inject), plus — when KMS_SEALED_SHARE_PATH
 /// points at a durable volume — an auto-persisted file a restart reloads with zero pipeline
-/// involvement.
+/// involvement. This node's part of K, if any, goes in the same record (`seal`).
 async fn persist_sealed(state: &AppState, rec: &crate::seal::SealedShareV1) {
+    let mut rec = rec.clone();
+    rec.k = state.k.read().await.as_ref().map(|k| k.to_sealed());
+    let rec = &rec;
     match crate::seal::seal_b64(&state.signing_key, rec, state.config.pq.require_cluster) {
         Ok(b64) => {
             *state.sealed_share.write().await = Some(b64.clone());
@@ -423,6 +430,44 @@ async fn persist_sealed(state: &AppState, rec: &crate::seal::SealedShareV1) {
             crate::metrics::inc(&crate::metrics::m().sealed_persist_fail);
             tracing::warn!(error = %e, "failed to seal share for persistence");
         }
+    }
+}
+
+/// Re-seal the current share with the current K: after K changes while the share does not.
+pub(crate) async fn persist_current(state: &AppState) {
+    let shard = state.shard.read().await.clone();
+    let group_pubkey = state.group_pubkey.read().await.clone();
+    match (shard, group_pubkey) {
+        (Some(s), Some(gpk)) => {
+            let rec = crate::seal::SealedShareV1::new(s.shard_index, s.epoch, gpk, s.shard_bytes);
+            persist_sealed(state, &rec).await;
+        }
+        // K comes only after the share (kmaster::tick), so this is a race with a reshare
+        // swapping the share; the reshare's own store will seal K along with it.
+        _ => tracing::warn!("K changed while this node holds no share: sealed with the next share"),
+    }
+}
+
+/// Adopt the K a sealed record carried, if it is whole and for this committee. K has no
+/// epochs: a share too old to use still comes with a K that is current.
+async fn adopt_sealed_k(state: &AppState, rec: &crate::seal::SealedShareV1) {
+    let Some(sealed) = &rec.k else { return };
+    let cluster = &state.config.cluster;
+    match crate::kmaster::KState::from_sealed(sealed) {
+        Ok(k) if (k.n, k.t) != (cluster.total_nodes, cluster.threshold) => tracing::warn!(
+            sealed = format!("{} of {}", k.t, k.n),
+            "sealed K is for another committee shape — not adopted"
+        ),
+        Ok(k) if k.own_id != rec.shard_index => tracing::warn!(
+            "sealed K belongs to participant {}, the share to {} — not adopted",
+            k.own_id,
+            rec.shard_index
+        ),
+        Ok(k) => {
+            info!(k_check = %hex::encode(k.check), "reloaded K from the sealed record");
+            *state.k.write().await = Some(std::sync::Arc::new(k));
+        }
+        Err(e) => tracing::warn!(error = %e, "sealed K is not whole — not adopted; will recover"),
     }
 }
 
@@ -474,6 +519,8 @@ async fn try_reload_sealed(state: &AppState) -> bool {
             return false;
         }
     };
+
+    adopt_sealed_k(state, &rec).await;
 
     // Freshness: don't adopt a share the cluster has already moved past. Give gossip a moment to
     // learn peers' epochs (own shard isn't loaded yet, so known_epoch = max peer epoch), then

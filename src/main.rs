@@ -8,11 +8,13 @@ mod grpc;
 mod hybrid_kem;
 mod envelope;
 mod init;
+mod kmaster;
 mod metrics;
 mod seal;
 mod server;
 mod tee;
 mod verifier;
+mod rss;
 
 use anyhow::{Context, Result};
 use tracing::info;
@@ -112,6 +114,7 @@ async fn main() -> Result<()> {
     // cluster never triggers genesis, so a restarted node can't silently mint a new master.
     grpc::start_gossip_task(state.clone());
     tokio::spawn(init::form_cluster(state.clone()));
+    tokio::spawn(kmaster::watchdog(state.clone()));
 
     let http_addr = config.server.bind.clone();
     let grpc_addr = config.server.grpc_bind.clone();

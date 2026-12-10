@@ -56,6 +56,11 @@
 //! it: `master_id` must match the cluster group pubkey (else a re-genesis happened) and `epoch`
 //! must not be behind the cluster (else the node fell behind during downtime) — otherwise the
 //! share is discarded and the node rejoins.
+//!
+//! Record version 2 is version 1 followed by the node's part of the symmetric master K
+//! (`SealedK`: its sub-keys, the commitments to all of them, the K check value). It is written
+//! only in envelope v2: sealed in ECIES, K would open the day the node's secp256k1 key does, so
+//! a node with no sealing key writes version 1 and gets K back from its peers after a restart.
 
 use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -73,6 +78,8 @@ const ENVELOPE_V1_ECIES: u8 = 1;
 const ENVELOPE_V2_AES: u8 = 2;
 const NONCE_LEN: usize = 12;
 const RECORD_VERSION: u16 = 1;
+/// Version 1 followed by the node's part of K.
+const RECORD_VERSION_WITH_K: u16 = 2;
 
 /// The versioned, sealed share record (see the module-level format spec).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +91,10 @@ pub struct SealedShareV1 {
     pub master_id: Vec<u8>,
     /// Canonical blsful `SecretKeyShare<Bls12381G2Impl>` bytes (= `crypto::share_to_bytes`).
     pub share: Vec<u8>,
+    /// This node's part of K, if it has one. Not in the version-1 layout: sealing it makes the
+    /// record version 2, and only envelope v2 carries it.
+    #[serde(skip)]
+    pub k: Option<SealedK>,
 }
 
 impl SealedShareV1 {
@@ -94,14 +105,91 @@ impl SealedShareV1 {
             epoch,
             master_id,
             share,
+            k: None,
         }
+    }
+}
+
+/// A node's part of the symmetric master K at rest (`kmaster::KState`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedK {
+    pub n: u32,
+    pub t: u32,
+    /// The node's participant id when it got K: the sub-keys are the ones for this id.
+    pub own_id: u32,
+    pub check: [u8; 32],
+    /// The commitment to every sub-key of K, the node's or not.
+    pub commitments: Vec<(u64, [u8; 32])>,
+    /// The node's sub-keys.
+    pub subkeys: Vec<(u64, [u8; 32])>,
+}
+
+impl Drop for SealedK {
+    fn drop(&mut self) {
+        for (_, k) in self.subkeys.iter_mut() {
+            zeroize::Zeroize::zeroize(k);
+        }
+    }
+}
+
+/// Record version 2 on the wire: version 1's fields, then K.
+#[derive(Serialize, Deserialize)]
+struct RecordWithK {
+    record_version: u16,
+    shard_index: u32,
+    epoch: u64,
+    master_id: Vec<u8>,
+    share: Vec<u8>,
+    k: SealedK,
+}
+
+/// The record's bytes: version 2 when it carries K and is sealed symmetrically, else version 1.
+fn record_bytes(rec: &SealedShareV1, symmetric: bool) -> Result<Vec<u8>> {
+    let bytes = match (&rec.k, symmetric) {
+        (Some(k), true) => serde_bare::to_vec(&RecordWithK {
+            record_version: RECORD_VERSION_WITH_K,
+            shard_index: rec.shard_index,
+            epoch: rec.epoch,
+            master_id: rec.master_id.clone(),
+            share: rec.share.clone(),
+            k: k.clone(),
+        }),
+        _ => serde_bare::to_vec(&SealedShareV1 { record_version: RECORD_VERSION, ..rec.clone() }),
+    };
+    bytes.map_err(|e| anyhow!("seal serialize: {}", e))
+}
+
+/// Parse a decrypted record. `None` for a version this build does not know. K is taken only
+/// from a symmetric envelope.
+fn parse_record(payload: &[u8], symmetric: bool) -> Result<Option<SealedShareV1>> {
+    let version = match payload {
+        [a, b, ..] => u16::from_le_bytes([*a, *b]),
+        _ => return Err(anyhow!("unseal: record too short")),
+    };
+    match version {
+        RECORD_VERSION => serde_bare::from_slice::<SealedShareV1>(payload)
+            .map(Some)
+            .map_err(|e| anyhow!("unseal deserialize: {}", e)),
+        RECORD_VERSION_WITH_K => {
+            let r: RecordWithK = serde_bare::from_slice(payload)
+                .map_err(|e| anyhow!("unseal deserialize: {}", e))?;
+            Ok(Some(SealedShareV1 {
+                record_version: RECORD_VERSION,
+                shard_index: r.shard_index,
+                epoch: r.epoch,
+                master_id: r.master_id,
+                share: r.share,
+                k: symmetric.then_some(r.k),
+            }))
+        }
+        _ => Ok(None), // future record format we can't read
     }
 }
 
 /// Seal `rec` into the raw blob bytes, for `node` alone: envelope v2 under its sealing key
 /// when it has one, v1 (ECIES to its own signer) otherwise — which `require_pq` refuses.
 pub fn seal_to_bytes(node: &NodeKey, rec: &SealedShareV1, require_pq: bool) -> Result<Vec<u8>> {
-    let payload = serde_bare::to_vec(rec).map_err(|e| anyhow!("seal serialize: {}", e))?;
+    let payload = record_bytes(rec, node.seal_key.is_some())?;
     match &node.seal_key {
         Some(key) => {
             let mut nonce = [0u8; NONCE_LEN];
@@ -140,6 +228,7 @@ pub fn unseal_from_bytes(
     if buf.len() < 5 || buf[0..4] != MAGIC {
         return Ok(None); // not one of our sealed blobs
     }
+    let symmetric = buf[4] == ENVELOPE_V2_AES;
     let payload = match buf[4] {
         ENVELOPE_V2_AES => {
             let Some(key) = &node.seal_key else {
@@ -166,12 +255,7 @@ pub fn unseal_from_bytes(
         },
         _ => return Ok(None), // unknown envelope version — don't guess
     };
-    let rec: SealedShareV1 =
-        serde_bare::from_slice(&payload).map_err(|e| anyhow!("unseal deserialize: {}", e))?;
-    if rec.record_version != RECORD_VERSION {
-        return Ok(None); // future record format we can't read
-    }
-    Ok(Some(rec))
+    parse_record(&payload, symmetric)
 }
 
 /// Whether a base64url blob is in the ECIES envelope (v1), which a node with a sealing key
@@ -283,6 +367,43 @@ mod tests {
         let v1 = seal_b64(&old, &rec(), false).unwrap();
         assert!(unseal_b64(&v1, &old, true).unwrap().is_none());
         assert!(unseal_b64(&v1, &old, false).unwrap().is_some());
+    }
+
+    fn rec_with_k() -> SealedShareV1 {
+        SealedShareV1 {
+            k: Some(SealedK {
+                n: 5,
+                t: 3,
+                own_id: 3,
+                check: [9u8; 32],
+                commitments: vec![(3, [1u8; 32]), (5, [2u8; 32])],
+                subkeys: vec![(3, [4u8; 32])],
+            }),
+            ..rec()
+        }
+    }
+
+    #[test]
+    fn k_rides_in_the_symmetric_envelope_and_nowhere_else() {
+        let n = node(7, Some(1));
+        let s = seal_b64(&n, &rec_with_k(), false).unwrap();
+        assert_eq!(unseal_b64(&s, &n, false).unwrap().unwrap(), rec_with_k());
+
+        // No sealing key: the share is sealed in ECIES as before, without K.
+        let old = node(7, None);
+        let s = seal_b64(&old, &rec_with_k(), false).unwrap();
+        let got = unseal_b64(&s, &old, false).unwrap().unwrap();
+        assert_eq!(got, rec(), "K never goes into the ECIES envelope");
+
+        // A record without K is still version 1, which older builds read.
+        let raw = record_bytes(&rec(), true).unwrap();
+        assert_eq!(u16::from_le_bytes([raw[0], raw[1]]), RECORD_VERSION);
+        let raw = record_bytes(&rec_with_k(), true).unwrap();
+        assert_eq!(u16::from_le_bytes([raw[0], raw[1]]), RECORD_VERSION_WITH_K);
+        // A record version this build does not know reads as no usable share.
+        let mut future = raw.clone();
+        future[0] = 9;
+        assert!(parse_record(&future, true).unwrap().is_none());
     }
 
     #[test]

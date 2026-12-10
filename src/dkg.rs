@@ -61,7 +61,7 @@ fn de<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T> {
 
 /// Await round `round` until messages from all `expected` participant ids are buffered.
 /// Returns `from_index -> (broadcast_bytes, decrypted_p2p_bytes)`.
-async fn await_round(
+pub(crate) async fn await_round(
     state: &AppState,
     session_id: &str,
     round: u32,
@@ -100,7 +100,7 @@ async fn await_round(
 }
 
 /// Send this node's round message to every peer (round-1 also carries per-peer encrypted p2p).
-async fn broadcast_round(
+pub(crate) async fn broadcast_round(
     state: &AppState,
     session_id: &str,
     round: u32,
@@ -130,7 +130,7 @@ async fn broadcast_round(
 }
 
 /// Drop this node's ML-KEM key pair for the session, if it still holds one.
-async fn drop_session_kem(state: &AppState, session_id: &str) {
+pub(crate) async fn drop_session_kem(state: &AppState, session_id: &str) {
     if let Some(s) = state.dkg_sessions.write().await.get_mut(session_id) {
         s.kem = None;
     }
@@ -141,14 +141,17 @@ async fn drop_session_kem(state: &AppState, session_id: &str) {
 /// Returns participant id → that peer's session key. A peer is waited for if it speaks hybrid
 /// (it gossips a standing key) or if `[pq] require_cluster` is on; one that announces nothing
 /// is absent from the map and gets ECIES, which `seal_for` refuses under `require_cluster`.
-async fn exchange_session_kems(
+/// `force_pq` waits for every peer whatever the config: a session whose secrets must never
+/// travel in ECIES (K).
+pub(crate) async fn exchange_session_kems(
     state: &AppState,
     session_id: &str,
     own_id: u32,
     peers: &[SessionPeer],
     round_timeout: Duration,
+    force_pq: bool,
 ) -> Result<HashMap<u32, Vec<u8>>> {
-    let require_pq = state.config.pq.require_cluster;
+    let require_pq = force_pq || state.config.pq.require_cluster;
     let (pair, offer) = session_kem(&state.signing_key, session_id)
         .map_err(|e| anyhow!("session ML-KEM key: {}", e))?;
     {
@@ -237,7 +240,7 @@ where
 
     // ── Round 0: a fresh ML-KEM key per participant, for this session only ──
     let session_keys =
-        exchange_session_kems(state, session_id, own_id, peers, round_timeout).await?;
+        exchange_session_kems(state, session_id, own_id, peers, round_timeout, false).await?;
 
     // ── Round 1: broadcast commitments + per-peer encrypted p2p share ──
     let (b1, p2p1) = participant.round1().map_err(|e| anyhow!("round1: {:?}", e))?;

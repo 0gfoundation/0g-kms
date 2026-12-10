@@ -2530,6 +2530,7 @@ dependencies = [
  "group",
  "hex",
  "hkdf",
+ "hmac",
  "k256",
  "ml-kem",
  "prost",

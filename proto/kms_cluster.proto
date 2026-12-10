@@ -52,6 +52,23 @@ service KmsCluster {
   // master is preserved. The recipient runs the session in the background and replaces its
   // own share with the refreshed one. Idempotent per session_id.
   rpc StartReshare(ReshareRequest) returns (ReshareAck);
+
+  // ─── The symmetric master K (src/rss.rs, src/kmaster.rs) ───
+  // Everything below is sealed hybrid to an ML-KEM key the caller made for the request (or,
+  // for StartKGenesis's session, announced in round 0) — never ECIES, whatever [pq] says.
+
+  // This node's answers HMAC(k_T, msg) for every sub-key k_T of K it holds, msg = the v2
+  // derivation message for (app_id, material). The coordinator takes one answer per sub-key,
+  // compares the ones it gets twice, and XORs them.
+  rpc GetKPartial(KPartialRequest) returns (EncryptedKPart);
+
+  // The caller's sub-keys of K that this node holds too, with the commitment to every sub-key
+  // and the K check value: how a node that lost K gets it back from its peers.
+  rpc GetKShares(KSharesRequest) returns (EncryptedKPart);
+
+  // Join the K genesis session `session_id`, which participant 1 starts once every node can
+  // hold K and none does. Runs in the background, like StartReshare.
+  rpc StartKGenesis(KGenesisRequest) returns (KGenesisAck);
 }
 
 // ─── DPRF messages ────────────────────────────────────────────────────────────
@@ -121,6 +138,14 @@ message NodeInfo {
                             // announces a key of its own in each DKG round 0); nothing is sealed
                             // to it but an answer to a request that offers no key, which
                             // [pq] require_cluster refuses
+  KInfo  k            = 7;  // the node's K state; absent = it cannot hold K (a build that
+                            // predates it, or no symmetric sealing key). Taken from the node's
+                            // own push only: a relayed copy is ignored
+}
+
+message KInfo {
+  bytes check = 1;  // the K check value F(CHECK_MESSAGE), the same on every node that holds K;
+                    // empty = it holds none yet
 }
 
 message GossipRequest {
@@ -135,6 +160,10 @@ message GossipResponse {
 
 message DkgRoundMsg {
   string session_id = 1;  // "genesis:{app_id}" | "reshare:{app_id}:{epoch}:{nonce}" | "refresh:…"
+                         // | "k-genesis:{app_id}:{nonce}" (K: round 1 p2p = the sub-keys the
+                         // sender deals the recipient; round 2 broadcast = the sender's
+                         // commitments and check answers; the sender must be the node at
+                         // from_index)
   uint32 round      = 2;  // 0..5
   uint32 from_index = 3;  // sender's 1-based nodeList participant id
   bytes  broadcast  = 4;  // round 0: a KemKey (protobuf) — the sender's ML-KEM key for this
@@ -159,3 +188,28 @@ message ReshareRequest {
 }
 
 message ReshareAck {}
+
+// ─── K messages ───────────────────────────────────────────────────────────────
+
+message KPartialRequest {
+  string app_id     = 1;
+  bytes  material   = 2;
+  KemKey caller_kem = 3;  // required: the answers are sealed to it
+}
+
+message KSharesRequest {
+  KemKey caller_kem = 1;  // required: the sub-keys are sealed to it
+}
+
+message EncryptedKPart {
+  bytes  ciphertext = 1;  // hybrid-sealed serde_bare payload
+  uint32 from_id    = 2;  // the responder's participant id; must be its nodeList position
+  bytes  signature  = 3;  // the responder's recoverable secp256k1 signature over
+                          // bind(method, caller_addr, from_id, ciphertext)
+}
+
+message KGenesisRequest {
+  string session_id = 1;  // "k-genesis:{app_id}:{nonce}"
+}
+
+message KGenesisAck {}

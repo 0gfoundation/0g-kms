@@ -11,6 +11,8 @@
 //!   cargo run --example dprf_client -- <node_http_url> <app_id> <material_hex> <privkey_hex>
 //!
 //! With DPRF_CLIENT_ECIES=1 it offers no ML-KEM key, as a tapp-server < 0.12.0 would.
+//! With DPRF_CLIENT_VERSION=2 it asks for a version-2 key (both masters, see the README), and
+//! refuses an answer that is not one — a KMS that predates versions answers 1 regardless.
 //!
 //! Example:
 //!   cargo run --example dprf_client -- http://localhost:9101 0g-kms 00112233 \
@@ -66,6 +68,15 @@ fn main() -> Result<()> {
             hex::encode(eip191(&sk, &format!("GetSecretResourceKem:{}:{}", ts, digest))?).into();
     }
 
+    let version: u64 = std::env::var("DPRF_CLIENT_VERSION")
+        .ok()
+        .map(|v| v.parse())
+        .transpose()?
+        .unwrap_or(1);
+    if version != 1 {
+        body["version"] = version.into();
+    }
+
     let resp = reqwest::blocking::Client::new().post(&url).json(&body).send()?;
     let status = resp.status();
     let text = resp.text()?;
@@ -74,6 +85,11 @@ fn main() -> Result<()> {
     }
 
     let v: serde_json::Value = serde_json::from_str(&text)?;
+    // Absent from a KMS that predates versions: its keys are all version 1.
+    let answered = v["version"].as_u64().unwrap_or(1);
+    if answered != version {
+        return Err(anyhow!("asked for a version-{version} key, got version {answered}"));
+    }
     let ct_hex = v["encrypted_secret"]
         .as_str()
         .ok_or_else(|| anyhow!("no encrypted_secret in response: {}", text))?;
@@ -85,6 +101,7 @@ fn main() -> Result<()> {
     };
 
     eprintln!("scheme: {}", v["scheme"].as_str().unwrap_or("ecies (no scheme field)"));
+    eprintln!("version: {answered}");
     println!("{}", hex::encode(&app_key));
     Ok(())
 }

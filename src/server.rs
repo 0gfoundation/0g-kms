@@ -51,6 +51,9 @@ pub struct PeerInfo {
     /// Keys this peer signed before this time are stale: it has since told us directly that
     /// it has none (see `envelope::learn_kem`). Unix seconds; 0 = no such report.
     pub kem_floor: u64,
+    /// The peer's K state, from its own gossip only: `None` = it cannot hold K (or has not
+    /// pushed to us yet), `Some(empty)` = it holds none yet, else its K check value.
+    pub k: Option<Vec<u8>>,
 }
 
 impl PeerInfo {
@@ -116,6 +119,11 @@ pub struct AppState {
     /// GET /sealed-share so the deploy pipeline can fetch it without grepping logs. It is
     /// ECIES ciphertext to this node's own TEE key — safe to expose, same as logging it.
     pub sealed_share: Arc<RwLock<Option<String>>>,
+    /// This node's part of the symmetric master K (`kmaster`); None until K genesis or recovery.
+    pub k: Arc<RwLock<Option<Arc<crate::kmaster::KState>>>>,
+    /// Held for the length of anything that changes K (a genesis, a recovery), so two never
+    /// run at once.
+    pub k_busy: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -129,6 +137,8 @@ impl AppState {
             dkg_sessions: Arc::new(RwLock::new(HashMap::new())),
             group_pubkey: Arc::new(RwLock::new(None)),
             sealed_share: Arc::new(RwLock::new(None)),
+            k: Arc::new(RwLock::new(None)),
+            k_busy: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -195,6 +205,16 @@ pub struct AppKeyRequest {
     /// attacker on the path swapped in.
     #[serde(default)]
     pub kem_signature: String,
+    /// Which derivation: 1 (default) = the BLS master alone; 2 = both the BLS master and the
+    /// symmetric master K (`kmaster::v2_key`), which a quantum computer cannot recompute from
+    /// anything public. 2 is answered only hybrid-encrypted. A KMS that predates this field
+    /// ignores it and answers 1 — check the response's `version`.
+    #[serde(default = "default_version")]
+    pub version: u32,
+}
+
+fn default_version() -> u32 {
+    1
 }
 
 #[derive(Serialize)]
@@ -203,6 +223,9 @@ pub struct AppKeyResponse {
     /// "hybrid-v1" (secp256k1 + ML-KEM-768, src/hybrid_kem.rs) or "ecies". Absent from KMS
     /// builds before hybrid encryption, whose answers are all ECIES.
     pub scheme: &'static str,
+    /// The derivation the key comes from (see `AppKeyRequest::version`). Absent from builds
+    /// that predate it, whose keys are all version 1.
+    pub version: u32,
 }
 
 pub async fn handle_app_key(
@@ -210,6 +233,7 @@ pub async fn handle_app_key(
     Json(req): Json<AppKeyRequest>,
 ) -> Result<impl IntoResponse, KmsError> {
     let app_id = req.app_id.clone();
+    let version = req.version;
     let started = std::time::Instant::now();
     let r = app_key_inner(&state, req).await;
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -241,12 +265,15 @@ pub async fn handle_app_key(
         Ok((_, trace)) => tracing::info!(
             app_id = %app_id,
             result,
+            version,
             coordinator = trace.coordinator,
             epoch = trace.epoch,
             // Comma-separated rather than Debug-formatted: `1,3` survives a log pipeline as a
             // plain string a query can match on, where `[1, 3]` would not.
             servers = %trace.servers.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","),
             server_count = trace.servers.len(),
+            // Version 2 only: the nodes whose K answers went in.
+            k_servers = %trace.k_servers.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","),
             duration_ms,
             "app-key issued"
         ),
@@ -254,6 +281,7 @@ pub async fn handle_app_key(
         Err(e) => tracing::warn!(
             app_id = %app_id,
             result,
+            version,
             error = %e,
             duration_ms,
             "app-key failed"
@@ -332,6 +360,20 @@ async fn app_key_inner(
     //     An ML-KEM key that is not the requester's, or none where one is required, costs the
     //     cluster nothing either.
     let kem = consumer_kem(&req, &recovered_addr)?;
+    if req.version != 1 && req.version != 2 {
+        return Err(KmsError::BadRequest(format!(
+            "unknown version {}: this KMS derives version 1 or 2",
+            req.version
+        )));
+    }
+    // Version 2 exists so the key outlives a quantum computer; sent in ECIES, it would not.
+    if req.version == 2 && kem.is_none() {
+        return Err(KmsError::BadRequest(
+            "version 2 is answered only hybrid-encrypted: the request must offer an ML-KEM key \
+             (kem_pubkey)"
+                .into(),
+        ));
+    }
     if kem.is_none() && state.config.pq.require_consumers {
         return Err(KmsError::BadRequest(
             "this KMS answers only hybrid-encrypted, and the request offers no ML-KEM key \
@@ -344,7 +386,17 @@ async fn app_key_inner(
     //    the app key, bound to (app_id, material). The master is never reconstructed.
     let material = hex::decode(req.material.trim_start_matches("0x"))
         .map_err(|_| KmsError::BadRequest("invalid material hex".into()))?;
-    let (app_key, trace) = collect_and_dprf(state, &req.app_id, &material).await?;
+    let (app_key, trace) = if req.version == 2 {
+        // Both masters' derivations of the same (app_id, material), collected at once.
+        let ((v1, mut trace), (from_k, k_servers)) = tokio::try_join!(
+            collect_and_dprf(state, &req.app_id, &material),
+            crate::kmaster::collect(state, &req.app_id, &material),
+        )?;
+        trace.k_servers = k_servers;
+        (crate::kmaster::v2_key(&v1, &from_k), trace)
+    } else {
+        collect_and_dprf(state, &req.app_id, &material).await?
+    };
 
     // 4. Encrypt for the caller: hybrid when it sent an ML-KEM key it vouches for.
     // The only realistic failure here is a caller key that is not a valid curve point or
@@ -364,6 +416,7 @@ async fn app_key_inner(
             Json(AppKeyResponse {
                 encrypted_secret: hex::encode(ciphertext),
                 scheme: if kem.is_some() { "hybrid-v1" } else { "ecies" },
+                version: req.version,
             }),
         ),
         trace,
@@ -505,6 +558,9 @@ pub async fn handle_peers(State(state): State<AppState>) -> impl IntoResponse {
                 // Whether we encrypt to it hybrid (it gossiped an ML-KEM key it signed). All
                 // true is when [pq] require_cluster can be turned on.
                 "pq": p.kem.is_some(),
+                // Its K: null = it cannot hold K, "" = it holds none yet, else its K check
+                // value, which must equal ours.
+                "k_check": p.k.as_ref().map(hex::encode),
                 // Empty = the peer has not reported one (no share yet, or it predates the
                 // gossip field). That reads as unknown, not as a disagreement.
                 "group_pubkey": if p.group_pubkey.is_empty() {
@@ -537,6 +593,11 @@ pub async fn handle_peers(State(state): State<AppState>) -> impl IntoResponse {
             // Whether the ML-KEM key and the sealed share are keyed from tapp-server's root
             // secret (>= 0.12.0). false: random ML-KEM key per process, share sealed in ECIES.
             "root_secret": state.signing_key.seal_key.is_some(),
+            // Whether this node can hold the symmetric master K, and its K check value if it
+            // does (null until K genesis or recovery). Version-2 keys need K on `threshold`
+            // nodes.
+            "k_capable": crate::kmaster::capable(&state),
+            "k_check": state.k.read().await.as_ref().map(|k| hex::encode(k.check)),
         },
         "pq": {
             "require_cluster": state.config.pq.require_cluster,

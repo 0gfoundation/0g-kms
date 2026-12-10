@@ -1,8 +1,9 @@
 # 0g-kms cluster: lifecycle & API
 
 How the KMS cluster forms and operates: **init (genesis) · join · rejoin/recovery · request
-a key · authentication · refresh**. The master signing key is threshold-shared and **never
-reconstructed** on any node; app keys are derived by a threshold-BLS DPRF.
+a key · authentication · refresh**, and the second, symmetric master behind version-2 keys
+(§7). The master signing key is threshold-shared and **never reconstructed** on any node; app
+keys are derived by a threshold-BLS DPRF.
 
 ## Concepts
 
@@ -80,17 +81,25 @@ each loss; don't let live shares fall to `t-1`.
   "signature": "<hex EIP-191 personal_sign, 65 bytes r||s||v>",
   "material":  "<hex, optional>",  // bound into the key alongside app_id
   "kem_pubkey":    "<hex ML-KEM-768 public key, optional>",
-  "kem_signature": "<hex EIP-191 over GetSecretResourceKem:{timestamp}:{sha256(kem_pubkey) hex}>"
+  "kem_signature": "<hex EIP-191 over GetSecretResourceKem:{timestamp}:{sha256(kem_pubkey) hex}>",
+  "version":   2   // optional, default 1 — see below
 }
 ```
 - The signature is an **EIP-191 `personal_sign`** over `"GetSecretResource:{timestamp}"`.
-- Response: `{ "encrypted_secret": "<hex>", "scheme": "hybrid-v1" | "ecies" }` — the 32-byte
+- Response: `{ "encrypted_secret": "<hex>", "scheme": "hybrid-v1" | "ecies", "version": 1 | 2 }` — the 32-byte
   app key encrypted to the caller. With `kem_pubkey` (signed by the same key as the request)
   it is **hybrid**: secp256k1 ECDH + ML-KEM-768, combined by HKDF, sealed with AES-256-GCM
   (`src/hybrid_kem.rs`, identical to 0g-tapp's `tapp-common/src/hybrid_kem.rs`); decrypt with
   both private keys. Without it, ECIES to `pubkey` — refused under `[pq] require_consumers`.
-- Deterministic: same `(app_id, material)` → same key, from any coordinator. Different
-  `app_id` or `material` → different key.
+- Deterministic: same `(app_id, material, version)` → same key, from any coordinator. Different
+  `app_id`, `material` or `version` → different key.
+- `version` picks the derivation. **1** (default): the BLS master alone, as always. **2**: both
+  the BLS master and the symmetric master K (§7), `HKDF(v1 key ‖ F_K(app_id, material))` — the
+  one a quantum computer cannot recompute from the public `group_pubkey`. Version 2 is answered
+  only hybrid (a request without `kem_pubkey` gets 400), and only once the cluster holds K
+  (before that: "this node holds no K yet"). A KMS that predates the field ignores it and
+  answers a version-1 key, so **a caller that asked for 2 must check the response's `version`**
+  (absent = 1) and refuse anything else.
 
 Reference client: `cargo run --example dprf_client -- <node_url> <app_id> <material_hex> <priv_hex>`
 (uses the server's own `src/hybrid_kem.rs` and `ecies` so the response decrypts correctly; it
@@ -130,9 +139,10 @@ all are upgraded, `[pq] require_cluster = true` refuses the fallback (and the EC
 share); once every consuming tapp-server is ≥ 0.12.0, `[pq] require_consumers = true` refuses
 requests without an ML-KEM key. A node that speaks hybrid expects a round 0 from every peer
 that gossips an ML-KEM key, so it cannot share a session with a build of 0g-kms#19 without
-round 0, which gossips a key but announces none: ship the two together. Not
-covered: the master itself — a BLS12-381 scalar whose `group_pubkey` is public, from which a
-quantum computer computes it.
+round 0, which gossips a key but announces none: ship the two together. All of this protects
+keys in transit. The BLS master itself is a scalar whose `group_pubkey` is public, from which a
+quantum computer computes it — and with it every version-1 key, recorded or not. Version-2 keys
+(§7) are what that does not reach.
 
 ## 6. Refresh (proactive resharing)
 
@@ -143,18 +153,70 @@ useless (proactive security), while the master and every derived app key are unc
 pubkey byte-identical before/after).
 
 Run it periodically (e.g. per epoch) to bound the window in which an attacker must collect
-`≥t` shares. Recovery (§3) and refresh share the same machinery.
+`≥t` shares. Recovery (§3) and refresh share the same machinery. K (§7) is left as it is: it
+cannot be refreshed without changing every version-2 key.
 
 > ⚠️ In this build `/refresh` is unauthenticated (test harness). Production must gate it
 > (operator auth / on-chain policy). Likewise, avoid running a derive concurrently with a
 > reshare/refresh until derivations are quiesced during resharing (see PR follow-ups).
 
+## 7. The symmetric master K (version-2 keys)
+
+The BLS master is computable by a quantum computer from its public `group_pubkey`. K is a
+second master with no public counterpart: 32-byte keys and HMAC only (`src/rss.rs`).
+
+**Sharing.** For every set T of `t − 1` participant ids there is a random sub-key k_T; node i
+holds every k_T with i ∉ T. Any `t` nodes hold all of them between them; any `t − 1` nodes C lack
+k_C. `n = 5, t = 3`: 10 sub-keys, 6 per node. `F_K(msg) = ⊕_T HMAC-SHA256(k_T, msg)`: each node
+answers with HMAC(k_T, msg) for the sub-keys it holds (`GetKPartial`, sealed hybrid to a
+per-request ML-KEM key), the coordinator XORs one answer per sub-key. Every sub-key has
+`n − t + 1` holders, and answers from two holders of the same sub-key must agree — a disagreement
+fails the derive rather than hand out a key one of two nodes made up. With only `t` nodes up some
+sub-keys have a single answer; the derive goes ahead and logs that it was not cross-checked.
+
+**Why both masters.** F_K is keyed by the sub-keys themselves, so K cannot be refreshed: new
+sub-keys are a new F_K, and every key derived so far would change. A sub-key taken from a node
+stays good. The BLS shares do get refreshed (§6). A version-2 key is `HKDF(v1 key ‖ F_K)`, so
+it takes both: a quantum computer gets the v1 half from `group_pubkey` but not F_K; an attacker
+who takes nodes one at a time collects sub-keys of K but still needs `t` BLS shares of one epoch.
+
+**Genesis.** Automatic, once every committee member can hold K — it runs this build and its
+tapp-server sends a root secret (≥ 0.12.0), so K is sealed symmetrically and never in ECIES —
+and none does. Participant 1 starts a session `k-genesis:{app_id}:{nonce}` and every other node
+joins (`StartKGenesis`); all `n` take part. Round 0: per-session ML-KEM keys (§5). Round 1: the
+dealer of each sub-key (the lowest id that holds it) draws it and sends it to the other holders.
+Round 2: every node broadcasts the commitments (SHA-256) to the sub-keys it holds and its
+answers for a fixed check message; every holder of a sub-key must report the same commitment,
+and the answers combine into the **K check value**, which identifies K the way `group_pubkey`
+identifies the BLS master. Logs `K genesis complete … k_check=…` on every node. A K-round
+message must come from the node at its `from_index`. A node that holds K never joins a genesis.
+
+**Recovery.** A node with no K, among live nodes that hold one, asks them (`GetKShares`): each
+sends the caller's sub-keys it holds too, with the commitments to all of them. The commitments
+must be the same from everyone, each sub-key must match its commitment, and together they must
+be all of the caller's. Needs `t` live holders, like recovering a BLS share. Logs
+`K recovery complete`.
+
+**Persistence.** K rides in the sealed share (record version 2), only in the symmetric envelope;
+a restart that reloads the share reloads K (`reloaded K from the sealed record`). A node whose
+share is stale still keeps a K it reloaded: K has no epochs.
+
+**Checking it.** `/peers`: `self.k_capable`, `self.k_check`, and each peer's `k_check` (null =
+cannot hold K, "" = none yet). Every holder must show the same value; a node that sees another
+logs `K has forked`. Version-2 derives log `version=2 … k_servers=…`.
+
+**Not handled automatically:** a genesis that completes on fewer than `t` nodes (it needs every
+node through round 2, but a node can still drop out at the last moment) leaves a K that cannot
+be recovered and blocks a new genesis; and changing `total_nodes` or `threshold` would need K
+dealt afresh, which no path does yet — a node whose sealed K has another shape does not adopt
+it.
+
 ## Endpoints & ports (summary)
 
 | Endpoint | Where | Purpose |
 |---|---|---|
-| `POST /app-key` | HTTP (`server.bind`) | derive an app key (client-authenticated) |
+| `POST /app-key` | HTTP (`server.bind`) | derive an app key (client-authenticated); `version` 1 or 2 |
 | `POST /refresh` | HTTP (`server.bind`) | proactive committee-wide reshare |
-| `KmsCluster` gRPC | `server.grpc_bind` | inter-node: DPRF partials, DKG/reshare rounds, gossip |
+| `KmsCluster` gRPC | `server.grpc_bind` | inter-node: DPRF partials, DKG/reshare rounds, gossip, K answers / recovery / genesis |
 
 See `test/local-cluster/` for a runnable 3-node example (mock chain + mock TEE keys).
