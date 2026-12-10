@@ -401,11 +401,18 @@ async fn app_key_inner(
     // 4. Encrypt for the caller: hybrid when it sent an ML-KEM key it vouches for.
     // The only realistic failure here is a caller key that is not a valid curve point or
     // ML-KEM key — `app_key` is ours and always well-formed — so it is the caller's mistake.
+    // A version-2 key is sealed as one: the context is what binds the version, which nothing
+    // else on the wire authenticates (see `kmaster::CONTEXT_KMS_APP_KEY_V2`).
+    let context = if req.version == 2 {
+        crate::kmaster::CONTEXT_KMS_APP_KEY_V2
+    } else {
+        CONTEXT_KMS_APP_KEY
+    };
     let ciphertext = seal_for(
         &pubkey_bytes,
         kem.as_deref(),
         state.config.pq.require_consumers,
-        CONTEXT_KMS_APP_KEY,
+        context,
         &app_key,
     )
     .map_err(|e| KmsError::BadRequest(format!("cannot encrypt to caller: {}", e)))?;

@@ -94,8 +94,15 @@ fn main() -> Result<()> {
         .as_str()
         .ok_or_else(|| anyhow!("no encrypted_secret in response: {}", text))?;
     let ct = hex::decode(ct_hex.trim_start_matches("0x"))?;
+    // The version the answer is sealed as, which is what proves it (0g-kms
+    // kmaster::CONTEXT_KMS_APP_KEY_V2): the `version` field above is in the clear.
+    let context: &[u8] = if version == 2 {
+        b"0g-kms/app-key/v2"
+    } else {
+        hybrid_kem::CONTEXT_KMS_APP_KEY
+    };
     let app_key = match &kem {
-        Some(kem) if hybrid_kem::is_hybrid(&ct) => hybrid_kem::open(&priv_bytes, kem, hybrid_kem::CONTEXT_KMS_APP_KEY, &ct)
+        Some(kem) if hybrid_kem::is_hybrid(&ct) => hybrid_kem::open(&priv_bytes, kem, context, &ct)
             .map_err(|e| anyhow!("hybrid decrypt failed: {}", e))?,
         _ => ecies::decrypt(&priv_bytes, &ct).map_err(|e| anyhow!("ECIES decrypt failed: {}", e))?,
     };

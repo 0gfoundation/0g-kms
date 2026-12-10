@@ -99,7 +99,11 @@ each loss; don't let live shares fall to `t-1`.
   only hybrid (a request without `kem_pubkey` gets 400), and only once the cluster holds K
   (before that: "this node holds no K yet"). A KMS that predates the field ignores it and
   answers a version-1 key, so **a caller that asked for 2 must check the response's `version`**
-  (absent = 1) and refuse anything else.
+  (absent = 1) and refuse anything else. That field is in the clear and `version` is in no
+  signature, so the check alone stops only an honest old KMS. What proves the version is the
+  seal: a version-2 key is sealed under the context `0g-kms/app-key/v2` instead of
+  `0g-kms/app-key`, so a caller that asked for 2 opens the answer under that context, and a
+  version-1 key passed off as version 2 by someone on the path does not open.
 
 Reference client: `cargo run --example dprf_client -- <node_url> <app_id> <material_hex> <priv_hex>`
 (uses the server's own `src/hybrid_kem.rs` and `ecies` so the response decrypts correctly; it

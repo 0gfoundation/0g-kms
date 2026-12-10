@@ -69,6 +69,12 @@ use crate::tee::NodeKey;
 pub const CONTEXT_KMS_K_PARTIAL: &[u8] = b"0g-kms/k-partial";
 pub const CONTEXT_KMS_K_SHARES: &[u8] = b"0g-kms/k-shares";
 pub const CONTEXT_KMS_K_P2P: &[u8] = b"0g-kms/k-p2p";
+/// What a version-2 `/app-key` answer is sealed as, instead of `CONTEXT_KMS_APP_KEY`. The
+/// version is in no signature and in the clear in the response, so this is what tells a
+/// requester its answer really is version 2: an attacker on the path who strips `version` from
+/// the request and writes it back into the response hands over a version-1 key sealed under the
+/// version-1 context, which does not open under this one. tapp-server holds the same constant.
+pub const CONTEXT_KMS_APP_KEY_V2: &[u8] = b"0g-kms/app-key/v2";
 
 const K_ROUND_TIMEOUT: Duration = Duration::from_secs(60);
 const K_GENESIS_PREFIX: &str = "k-genesis:";
