@@ -669,10 +669,14 @@ async fn recover(state: &AppState, view: &View, check: &[u8]) -> Result<()> {
             ));
         }
         if p.check[..] != *check {
-            return Err(anyhow!(
-                "participant {from} holds another K than the one being recovered: not \
-                 recovering from either"
-            ));
+            // The K being recovered is the one t or more hold (choose_k); a member reporting
+            // another is passed over, not allowed to stop the recovery.
+            tracing::warn!(
+                participant = from,
+                theirs = %hex::encode(p.check),
+                "K recovery: a member holds another K than the one being recovered; ignored"
+            );
+            continue;
         }
         let theirs: BTreeMap<Subset, [u8; 32]> = p.commitments.iter().copied().collect();
         match &commitments {
@@ -783,12 +787,23 @@ async fn tick(state: &AppState) -> Result<()> {
             }
             Ok(())
         }
-        None if holders.len() > 1 => Err(anyhow!(
-            "live nodes hold {} different Ks; not recovering from any",
-            holders.len()
-        )),
-        None => match holders.iter().next() {
-            Some((check, _)) => recover(state, &view, check).await,
+        None => match choose_k(
+            holders.iter().map(|(check, who)| (check, who.len())),
+            state.config.cluster.threshold as usize,
+        )
+        .map_err(|e| anyhow!(e))?
+        {
+            Some(check) => {
+                for (other, who) in holders.iter().filter(|(c, _)| *c != check) {
+                    let ids: Vec<u32> = who.iter().map(|m| m.id).collect();
+                    tracing::warn!(
+                        theirs = %hex::encode(other),
+                        participants = ?ids,
+                        "ignoring nodes that report another K than the one t or more hold"
+                    );
+                }
+                recover(state, &view, check).await
+            }
             None if view.own_id == 1 && view.ready_for_genesis() => {
                 if let Err(e) = refuse_genesis(state) {
                     // Every node is up and none holds K: K is lost, not yet made.
@@ -802,6 +817,30 @@ async fn tick(state: &AppState) -> Result<()> {
             }
             None => Ok(()),
         },
+    }
+}
+
+/// Which K, among those the live nodes report, a node without K recovers: the only one, or
+/// else the one and only one at least `t` nodes hold. Fewer than `t` nodes cannot hold a K of
+/// their own making against `t` honest ones, so one node reporting another K — broken, or
+/// lying — no longer stops every other node from recovering. Two Ks each held by `t` or more
+/// is a real fork, and nothing is recovered. `None`: no live node holds K.
+fn choose_k<'a>(
+    holders: impl Iterator<Item = (&'a Vec<u8>, usize)>,
+    t: usize,
+) -> Result<Option<&'a Vec<u8>>, String> {
+    let holders: Vec<_> = holders.collect();
+    if holders.len() <= 1 {
+        return Ok(holders.first().map(|(check, _)| *check));
+    }
+    let backed: Vec<_> = holders.iter().filter(|(_, n)| *n >= t).collect();
+    match backed.as_slice() {
+        [(check, _)] => Ok(Some(*check)),
+        _ => Err(format!(
+            "live nodes hold {} different Ks, and not exactly one of them is held by {t} or more; \
+             not recovering from any",
+            holders.len()
+        )),
     }
 }
 
@@ -1125,6 +1164,21 @@ pub fn valid_genesis_session(app_id: &str, session_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_node_without_k_recovers_the_k_t_or_more_hold_whatever_one_other_says() {
+        let (a, b) = (vec![1u8; 32], vec![2u8; 32]);
+        // No K anywhere; one K: that one, however many hold it.
+        assert_eq!(choose_k(std::iter::empty(), 2), Ok(None));
+        assert_eq!(choose_k([(&a, 1)].into_iter(), 2), Ok(Some(&a)));
+        // One node reporting another K among four holding the real one: passed over.
+        assert_eq!(choose_k([(&a, 4), (&b, 1)].into_iter(), 2), Ok(Some(&a)));
+        assert_eq!(choose_k([(&b, 1), (&a, 3)].into_iter(), 3), Ok(Some(&a)));
+        // Two Ks each held by t or more: a fork, nothing recovered.
+        assert!(choose_k([(&a, 2), (&b, 2)].into_iter(), 2).is_err());
+        // Neither held by t: nothing to go by.
+        assert!(choose_k([(&a, 1), (&b, 1)].into_iter(), 2).is_err());
+    }
     use super::*;
 
     #[test]
