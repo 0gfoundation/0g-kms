@@ -12,6 +12,7 @@ use crate::{
     },
     envelope::{
         learn_kem, open_own, open_reply, own_kem_key, request_kem, seal_for, verified_kem_key,
+        verified_request_kem_key,
         CONTEXT_KMS_DKG_P2P,
         CONTEXT_KMS_PARTIAL, CONTEXT_KMS_SHARD,
     },
@@ -504,7 +505,7 @@ impl KmsCluster for KmsClusterService {
 /// The ML-KEM key a request for K material offers, verified against its sender. Required:
 /// what K answers goes only to a key made for the request, never to a standing one or ECIES.
 fn request_kem_of(caller: &[u8; 20], offered: Option<&KemKey>) -> Result<Vec<u8>, Status> {
-    verified_kem_key(caller, offered)
+    verified_request_kem_key(caller, offered)
         .map(|k| k.public_key)
         .ok_or_else(|| Status::failed_precondition("K is sent only to an ML-KEM key the request offers"))
 }
@@ -519,7 +520,7 @@ impl KmsClusterService {
     /// `require_cluster` every node sends a key with each request, and one without gets
     /// `None` here, which `seal_for` then refuses.
     async fn caller_kem(&self, caller: &[u8; 20], in_request: Option<&KemKey>) -> Option<Vec<u8>> {
-        if let Some(k) = verified_kem_key(caller, in_request) {
+        if let Some(k) = verified_request_kem_key(caller, in_request) {
             return Some(k.public_key);
         }
         if self.state.config.pq.require_cluster {
@@ -700,7 +701,14 @@ pub async fn send_dkg_round(
 ) -> anyhow::Result<()> {
     use tonic::transport::Channel;
 
-    let channel = Channel::from_shared(peer_url.to_string())?.connect().await?;
+    // Bounded, as every other cluster call is: a round message is retried
+    // (dkg::broadcast_round), and a peer that drops packets must cost seconds per try, not the
+    // OS connect timeout.
+    let channel = Channel::from_shared(peer_url.to_string())?
+        .connect_timeout(std::time::Duration::from_secs(2))
+        .timeout(std::time::Duration::from_secs(5))
+        .connect()
+        .await?;
     let mut client = proto::kms_cluster_client::KmsClusterClient::new(channel);
 
     let request = signed_call(

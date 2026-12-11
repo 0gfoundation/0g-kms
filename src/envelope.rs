@@ -96,11 +96,29 @@ pub fn open_reply(
     }
 }
 
+/// Which ML-KEM key a signature vouches for: a node's standing key, or one made for a single
+/// request. Each is signed under its own tag, so that a request's key cannot be swapped for the
+/// standing one (which lives as long as the node's root) on the way: the answer would then open
+/// for whoever takes that node later, which the request's key exists to prevent.
+#[derive(Clone, Copy)]
+enum KemUse {
+    Standing,
+    Request,
+}
+
 /// What a node signs to vouch for its ML-KEM key. Fixed layout: tag, 20-byte address, 8-byte
 /// time, 32-byte digest.
-fn kem_key_message(eth_addr: &[u8; 20], signed_at: u64, kem_public_key: &[u8]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(11 + 20 + 8 + 32);
-    m.extend_from_slice(b"kms-kem:v1:");
+fn kem_key_message(
+    kem_use: KemUse,
+    eth_addr: &[u8; 20],
+    signed_at: u64,
+    kem_public_key: &[u8],
+) -> Vec<u8> {
+    let mut m = Vec::with_capacity(19 + 20 + 8 + 32);
+    m.extend_from_slice(match kem_use {
+        KemUse::Standing => b"kms-kem:v1:".as_slice(),
+        KemUse::Request => b"kms-kem-request:v1:".as_slice(),
+    });
     m.extend_from_slice(eth_addr);
     m.extend_from_slice(&signed_at.to_be_bytes());
     m.extend_from_slice(&hybrid_kem::kem_public_key_digest(kem_public_key));
@@ -111,14 +129,14 @@ fn kem_key_message(eth_addr: &[u8; 20], signed_at: u64, kem_public_key: &[u8]) -
 /// speaks hybrid. Nothing is sealed to it but the answer to a request that offers no key of
 /// its own, and `require_cluster` refuses that.
 pub fn own_kem_key(node: &NodeKey) -> Result<KemKey, KmsError> {
-    signed_kem_key(node, &node.kem)
+    signed_kem_key(KemUse::Standing, node, &node.kem)
 }
 
 /// A fresh ML-KEM key pair for one request, and the signed [`KemKey`] that offers it. The
 /// answer comes back sealed to it; open it with [`open_reply`], then drop the pair.
 pub fn request_kem(node: &NodeKey) -> Result<(KemKeyPair, KemKey), KmsError> {
     let pair = KemKeyPair::generate();
-    let offer = signed_kem_key(node, &pair)?;
+    let offer = signed_kem_key(KemUse::Request, node, &pair)?;
     Ok((pair, offer))
 }
 
@@ -190,12 +208,12 @@ pub fn verified_session_kem(
     Ok(kem.public_key.clone())
 }
 
-fn signed_kem_key(node: &NodeKey, kem: &KemKeyPair) -> Result<KemKey, KmsError> {
+fn signed_kem_key(kem_use: KemUse, node: &NodeKey, kem: &KemKeyPair) -> Result<KemKey, KmsError> {
     let public_key = kem.public_key().to_vec();
     let signed_at = chrono::Utc::now().timestamp().max(0) as u64;
     let signature = sign_bytes(
         &node.private_key,
-        &kem_key_message(&node.eth_address, signed_at, &public_key),
+        &kem_key_message(kem_use, &node.eth_address, signed_at, &public_key),
     )
     .map_err(|e| KmsError::CryptoError(format!("signing an ML-KEM key: {e}")))?;
     Ok(KemKey {
@@ -237,6 +255,16 @@ pub fn learn_kem(
 /// absent key (a peer that predates them) and — logged — for one that does not verify. The
 /// signature is kept, so a key relayed through gossip can be checked again by whoever gets it.
 pub fn verified_kem_key(eth_addr: &[u8; 20], kem: Option<&KemKey>) -> Option<KemKey> {
+    verified(KemUse::Standing, eth_addr, kem)
+}
+
+/// [`verified_kem_key`] for the key a request offers: one signed as a request's, never a
+/// node's standing key.
+pub fn verified_request_kem_key(eth_addr: &[u8; 20], kem: Option<&KemKey>) -> Option<KemKey> {
+    verified(KemUse::Request, eth_addr, kem)
+}
+
+fn verified(kem_use: KemUse, eth_addr: &[u8; 20], kem: Option<&KemKey>) -> Option<KemKey> {
     let kem = kem?;
     if kem.public_key.is_empty() {
         return None;
@@ -246,7 +274,7 @@ pub fn verified_kem_key(eth_addr: &[u8; 20], kem: Option<&KemKey>) -> Option<Kem
         return None;
     }
     match recover_signer_address(
-        &kem_key_message(eth_addr, kem.signed_at, &kem.public_key),
+        &kem_key_message(kem_use, eth_addr, kem.signed_at, &kem.public_key),
         &kem.signature,
     ) {
         Ok(signer) if signer.0 == *eth_addr => Some(kem.clone()),
@@ -355,14 +383,18 @@ mod tests {
         let bob = node(9);
         let (pair, offer) = request_kem(&alice).unwrap();
         // Vouched for by Alice like her standing key, but not that key — and fresh each time.
-        let offered = verified_kem_key(&alice.eth_address, Some(&offer)).unwrap();
+        let offered = verified_request_kem_key(&alice.eth_address, Some(&offer)).unwrap();
+        // A request's key is not a standing key, and a standing key is not a request's.
+        assert_eq!(verified_kem_key(&alice.eth_address, Some(&offer)), None);
+        let standing = own_kem_key(&alice).unwrap();
+        assert_eq!(verified_request_kem_key(&alice.eth_address, Some(&standing)), None);
         assert_eq!(offered.public_key, pair.public_key());
         assert_ne!(offered.public_key, alice.kem.public_key());
         assert_ne!(
             request_kem(&alice).unwrap().1.public_key,
             offered.public_key
         );
-        assert_eq!(verified_kem_key(&bob.eth_address, Some(&offer)), None);
+        assert_eq!(verified_request_kem_key(&bob.eth_address, Some(&offer)), None);
 
         // What Bob seals to the offer opens with the request's pair, not Alice's standing key.
         let blob = seal_for(

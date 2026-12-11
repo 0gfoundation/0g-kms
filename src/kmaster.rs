@@ -863,8 +863,10 @@ pub async fn collect(
             None => break,
         }
     }
+    // Too few holders up: 409 like the unconfirmed case below, so a client moves on rather
+    // than retrying a node that cannot answer until more come back.
     let key = c.key().ok_or_else(|| {
-        KmsError::CryptoError(format!(
+        KmsError::NotReady(format!(
             "not enough nodes holding K answered: {:?}, need {} between them",
             c.contributors(),
             k.t
