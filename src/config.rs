@@ -9,6 +9,45 @@ pub struct Config {
     pub cluster: ClusterConfig,
     #[serde(default)]
     pub verifier: Option<VerifierConfig>,
+    #[serde(default)]
+    pub pq: PqConfig,
+    #[serde(default)]
+    pub auth: AuthConfig,
+}
+
+/// Whether a request may still be signed the old way, over a timestamp (and, between nodes, the
+/// method name) only. Such a signature can be lifted onto another request for as long as the
+/// timestamp is accepted: whoever sees one can change what it asks. Requests signed in full are
+/// used whenever the other side supports it; these refuse the old way. Both default to off, so
+/// a cluster upgrades node by node and its consumers tapp-server by tapp-server.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AuthConfig {
+    /// Refuse an inter-node call without `signature-v2`, and a partial request that does not
+    /// carry the /app-key request it serves; send no old-style signature. Turn on once every
+    /// node runs a build that signs in full (`/peers` shows `full_signatures`).
+    #[serde(default)]
+    pub require_full_cluster: bool,
+    /// Refuse an /app-key request without `request_signature` (tapp-server < 0.12.0), here and
+    /// when another node forwards one for a partial.
+    #[serde(default)]
+    pub require_full_consumers: bool,
+}
+
+/// Whether a secret may still travel in ECIES alone, which a quantum adversary who recorded it
+/// can open later. Hybrid encryption (secp256k1 + ML-KEM-768) is used whenever the other side
+/// supports it; these refuse the fallback. Both default to off so a cluster upgrades node by
+/// node, and its consumers tapp-server by tapp-server: turn each on once every node, or every
+/// consumer, runs a version that speaks hybrid (`/peers` shows which nodes do).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PqConfig {
+    /// Refuse to send a partial, a share or a DKG p2p message to a peer without an ML-KEM key,
+    /// to accept one that arrived in ECIES, and to seal or reload a share without the root
+    /// secret (sealed-share envelope v1).
+    #[serde(default)]
+    pub require_cluster: bool,
+    /// Refuse an /app-key request that carries no ML-KEM key (tapp-server < 0.12.0).
+    #[serde(default)]
+    pub require_consumers: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

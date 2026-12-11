@@ -2,16 +2,23 @@
 //!
 //! Drives one gennaro-dkg participant through the 5 rounds, exchanging messages with the
 //! other participants: each round's broadcast goes to every peer, and the round-1 p2p share
-//! is ECIES-encrypted per recipient. A per-round barrier waits for every expected
-//! participant before advancing. Generic over the participant impl, so the same driver runs
-//! genesis (fresh `SecretParticipant`), reshare dealers (`SecretParticipant::with_secret`)
-//! and a recovering node (`RefreshParticipant`).
+//! is sealed per recipient. A per-round barrier waits for every expected participant before
+//! advancing. Generic over the participant impl, so the same driver runs genesis (fresh
+//! `SecretParticipant`), reshare dealers (`SecretParticipant::with_secret`) and a recovering
+//! node (`RefreshParticipant`).
+//!
+//! Round 0 comes first: each participant announces a fresh ML-KEM key for this session alone
+//! (`envelope::session_kem`), and round-1 shares are sealed to it, hybrid with the
+//! recipient's node key. The key pair is dropped once round 1 is in, so a node taken later
+//! cannot open the shares it was dealt in earlier sessions. A peer that predates ML-KEM keys
+//! announces none and gets ECIES, unless `[pq] require_cluster` refuses it.
 //!
 //! The recipient side is `grpc::dkg_round` (buffers into `AppState.dkg_sessions`); this
 //! module is the sender/driver side. The resulting scalar share bridges into a blsful
 //! `SecretKeyShare` via `crypto::gennaro_share_to_blsful` — the DPRF path is unchanged.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -19,8 +26,12 @@ use gennaro_dkg::{
     Participant, ParticipantImpl, Round1BroadcastData, Round1P2PData, Round2EchoBroadcastData,
     Round3BroadcastData, Round4EchoBroadcastData,
 };
+use prost::Message;
 
-use crate::crypto::{ecies_encrypt, sign_request, DkgGroup, DkgScalar};
+use crate::auth::eth_address_from_pubkey;
+use crate::crypto::{DkgGroup, DkgScalar};
+use crate::envelope::{seal_for, session_kem, verified_session_kem, CONTEXT_KMS_DKG_P2P};
+use crate::grpc::proto::KemKey;
 use crate::grpc::send_dkg_round;
 use crate::server::AppState;
 
@@ -30,8 +41,12 @@ pub struct SessionPeer {
     /// 1-based participant id (nodeList position).
     pub id: u32,
     pub grpc_url: String,
-    /// Uncompressed secp256k1 pubkey (65 bytes) for round-1 p2p ECIES.
+    /// Uncompressed secp256k1 pubkey (65 bytes): the classical half of round-1 p2p encryption.
     pub pubkey: Vec<u8>,
+    /// The peer's standing ML-KEM-768 key (gossiped, verified). Not sealed to: it says the
+    /// peer speaks hybrid, so it will announce a session key in round 0. `None` for a peer
+    /// that predates them, which then gets ECIES — unless `[pq] require_cluster`.
+    pub kem: Option<Vec<u8>>,
     /// Peer's current polynomial epoch (gossiped; 0 = no share). A peer with epoch > 0 holds
     /// a share and can act as a reshare dealer.
     pub epoch: u64,
@@ -46,7 +61,7 @@ fn de<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T> {
 
 /// Await round `round` until messages from all `expected` participant ids are buffered.
 /// Returns `from_index -> (broadcast_bytes, decrypted_p2p_bytes)`.
-async fn await_round(
+pub(crate) async fn await_round(
     state: &AppState,
     session_id: &str,
     round: u32,
@@ -84,8 +99,8 @@ async fn await_round(
     }
 }
 
-/// Send this node's round message to every peer (round-1 also carries per-peer ECIES p2p).
-async fn broadcast_round(
+/// Send this node's round message to every peer (round-1 also carries per-peer encrypted p2p).
+pub(crate) async fn broadcast_round(
     state: &AppState,
     session_id: &str,
     round: u32,
@@ -94,17 +109,23 @@ async fn broadcast_round(
     p2p_per_peer: &HashMap<u32, Vec<u8>>,
     peers: &[SessionPeer],
 ) -> Result<()> {
-    let ts = chrono::Utc::now().timestamp();
-    let sig = sign_request(&state.signing_key.private_key, "DkgRound", ts)?;
     let sends = peers.iter().map(|peer| {
         let p2p = p2p_per_peer.get(&peer.id).cloned().unwrap_or_default();
         let bcast = broadcast.clone();
-        let sig = sig.clone();
         let sid = session_id.to_string();
         let url = peer.grpc_url.clone();
         async move {
-            if let Err(e) =
-                send_dkg_round(&url, &sid, round, own_id, bcast, p2p, &sig, ts).await
+            if let Err(e) = send_dkg_round(
+                &url,
+                &sid,
+                round,
+                own_id,
+                bcast,
+                p2p,
+                &state.signing_key,
+                &state.config,
+            )
+            .await
             {
                 tracing::warn!(peer = %url, round, error = %e, "dkg round send failed");
             }
@@ -114,8 +135,102 @@ async fn broadcast_round(
     Ok(())
 }
 
-/// Drive a full 5-round session and return `(secret_share_scalar, group_public_key)`.
+/// Drop this node's ML-KEM key pair for the session, if it still holds one.
+pub(crate) async fn drop_session_kem(state: &AppState, session_id: &str) {
+    if let Some(s) = state.dkg_sessions.write().await.get_mut(session_id) {
+        s.kem = None;
+    }
+}
+
+/// Round 0: announce a fresh ML-KEM key for this session, and collect the peers' keys.
+///
+/// Returns participant id → that peer's session key. A peer is waited for if it speaks hybrid
+/// (it gossips a standing key) or if `[pq] require_cluster` is on; one that announces nothing
+/// is absent from the map and gets ECIES, which `seal_for` refuses under `require_cluster`.
+/// `force_pq` waits for every peer whatever the config: a session whose secrets must never
+/// travel in ECIES (K).
+pub(crate) async fn exchange_session_kems(
+    state: &AppState,
+    session_id: &str,
+    own_id: u32,
+    peers: &[SessionPeer],
+    round_timeout: Duration,
+    force_pq: bool,
+) -> Result<HashMap<u32, Vec<u8>>> {
+    let require_pq = force_pq || state.config.pq.require_cluster;
+    let (pair, offer) = session_kem(&state.signing_key, session_id)
+        .map_err(|e| anyhow!("session ML-KEM key: {}", e))?;
+    {
+        let mut sessions = state.dkg_sessions.write().await;
+        let session = sessions.entry(session_id.to_string()).or_default();
+        // A genesis keeps its session id across retries, so announcements from a failed
+        // attempt can still be buffered, their key pairs long dropped. A peer's announcement
+        // for this attempt is at most one round timeout old — it waits that long for ours,
+        // then gives up and announces afresh — so anything older is dropped, not sealed to.
+        let cutoff = chrono::Utc::now().timestamp() - round_timeout.as_secs() as i64;
+        if let Some(r0) = session.rounds.get_mut(&0) {
+            r0.retain(|_, (announcement, _)| {
+                KemKey::decode(announcement.as_slice())
+                    .map(|k| k.signed_at as i64 >= cutoff)
+                    .unwrap_or(true)
+            });
+        }
+        // Held before it is announced: a peer seals to it only after seeing the announcement.
+        session.kem = Some(Arc::new(pair));
+    }
+    let announcement = offer.encode_to_vec();
+    broadcast_round(state, session_id, 0, own_id, announcement, &HashMap::new(), peers).await?;
+
+    let announcing: Vec<u32> = peers
+        .iter()
+        .filter(|p| require_pq || p.kem.is_some())
+        .map(|p| p.id)
+        .collect();
+    let r0 = await_round(state, session_id, 0, &announcing, round_timeout).await?;
+
+    let now = chrono::Utc::now().timestamp();
+    let tolerance = state.config.server.timestamp_tolerance_secs;
+    let mut keys = HashMap::new();
+    // Also take a key from a peer that was not waited for — one gossip has not yet shown
+    // to speak hybrid — if it is already here.
+    for peer in peers {
+        let Some((announcement, _)) = r0.get(&peer.id) else {
+            continue;
+        };
+        let kem = KemKey::decode(announcement.as_slice())
+            .map_err(|e| anyhow!("round 0 from peer {}: {}", peer.id, e))?;
+        let addr = eth_address_from_pubkey(&peer.pubkey).0;
+        let key = verified_session_kem(&addr, session_id, &kem, now, tolerance)
+            .map_err(|e| anyhow!("session ML-KEM key from peer {}: {}", peer.id, e))?;
+        keys.insert(peer.id, key);
+    }
+    let legacy = peers.len() - keys.len();
+    tracing::info!(session = %session_id, with_key = keys.len(), legacy, "round 0: session ML-KEM keys in");
+    if legacy > 0 {
+        tracing::warn!(session = %session_id, legacy, "peers without a session ML-KEM key get round-1 shares in ECIES");
+    }
+    Ok(keys)
+}
+
+/// Drive a full session — round 0, then the 5 gennaro rounds — and return
+/// `(secret_share_scalar, group_public_key)`.
 pub async fn run_session<I>(
+    state: &AppState,
+    session_id: &str,
+    participant: Participant<I, DkgGroup>,
+    peers: &[SessionPeer],
+    round_timeout: Duration,
+) -> Result<(DkgScalar, DkgGroup)>
+where
+    I: ParticipantImpl<DkgGroup> + Default,
+{
+    let result = drive_session(state, session_id, participant, peers, round_timeout).await;
+    // However it ended, the session key goes now (a success has already dropped it).
+    drop_session_kem(state, session_id).await;
+    result
+}
+
+async fn drive_session<I>(
     state: &AppState,
     session_id: &str,
     mut participant: Participant<I, DkgGroup>,
@@ -129,7 +244,11 @@ where
     let expected: Vec<u32> = peers.iter().map(|p| p.id).collect();
     tracing::info!(session = %session_id, own_id, peers = expected.len(), "DKG session starting");
 
-    // ── Round 1: broadcast commitments + per-peer ECIES-encrypted p2p share ──
+    // ── Round 0: a fresh ML-KEM key per participant, for this session only ──
+    let session_keys =
+        exchange_session_kems(state, session_id, own_id, peers, round_timeout, false).await?;
+
+    // ── Round 1: broadcast commitments + per-peer encrypted p2p share ──
     let (b1, p2p1) = participant.round1().map_err(|e| anyhow!("round1: {:?}", e))?;
     let b1_bytes = ser(&b1)?;
     let mut p2p_enc: HashMap<u32, Vec<u8>> = HashMap::new();
@@ -137,12 +256,20 @@ where
         let share = p2p1
             .get(&(peer.id as usize))
             .ok_or_else(|| anyhow!("missing round1 p2p for peer {}", peer.id))?;
-        let enc = ecies_encrypt(&peer.pubkey, &ser(share)?)
-            .map_err(|e| anyhow!("round1 p2p ecies for peer {}: {}", peer.id, e))?;
+        let enc = seal_for(
+            &peer.pubkey,
+            session_keys.get(&peer.id).map(Vec::as_slice),
+            state.config.pq.require_cluster,
+            CONTEXT_KMS_DKG_P2P,
+            &ser(share)?,
+        )
+        .map_err(|e| anyhow!("round1 p2p encryption for peer {}: {}", peer.id, e))?;
         p2p_enc.insert(peer.id, enc);
     }
     broadcast_round(state, session_id, 1, own_id, b1_bytes, &p2p_enc, peers).await?;
     let r1 = await_round(state, session_id, 1, &expected, round_timeout).await?;
+    // Every round-1 share was opened on arrival: the session key has done its job.
+    drop_session_kem(state, session_id).await;
 
     let mut bmap1: BTreeMap<usize, Round1BroadcastData<DkgGroup>> = BTreeMap::new();
     let mut pmap1: BTreeMap<usize, Round1P2PData> = BTreeMap::new();

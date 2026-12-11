@@ -14,6 +14,15 @@ Each node signs the derivation message with its own share locally; the coordinat
 (σ → master is a discrete log, so one leaked app key exposes nothing else), and bound to both
 `app_id` and caller-supplied `material`.
 
+A quantum computer computes the master from the public `group_pubkey`. **Version-2 keys** add a
+second, symmetric master K, replicated-secret-shared across the same nodes, that it cannot:
+
+```
+app_key_v2 = HKDF(app_key ‖ F_K(app_id, material)),   F_K(msg) = ⊕_T HMAC(k_T, msg)
+```
+
+(docs/CLUSTER.md §7).
+
 ## Properties
 
 - **No single point.** Genesis is a leaderless DKG (gennaro); derivation never reconstructs the
@@ -24,9 +33,14 @@ Each node signs the derivation message with its own share locally; the coordinat
   direct-evidence liveness and can neither stall sessions nor slow derives.
 - **Proactive security.** `/refresh` rotates every share onto a new polynomial (same master):
   previously-leaked shares expire, derived keys never change.
-- **Restart persistence.** Shares can be sealed (ECIES to the node's own TEE key) and reloaded
+- **Restart persistence.** Shares can be sealed (AES-256-GCM under a key from tapp-server's
+  per-app root secret, tapp-server ≥ 0.12.0; ECIES to the node's own TEE key before) and reloaded
   across app restarts — the only mechanism that works at the threshold floor. A new TEE identity
   cannot decrypt an old blob (crash ≠ restart), and a stale blob is rejected by epoch.
+- **A second, symmetric master for version-2 keys.** K comes into being on its own once every
+  node can hold it (this build, tapp-server ≥ 0.12.0), is recovered from `t` live holders, and
+  is sealed with the share. It is never refreshed — that would change every version-2 key — which
+  is why version 2 combines it with the BLS master rather than replacing it.
 - **On-chain anchored identity.** Membership and authorization come from the TappRegistry
   nodeList (`getNodeList(app_id)`); every request is an EIP-191 signature recovered and checked
   against it (cached, 30s TTL). No shared secrets between nodes.
@@ -35,13 +49,13 @@ Each node signs the derivation message with its own share locally; the coordinat
 
 | Path | What |
 |---|---|
-| `src/` | server (`main`/`server`), DKG lifecycle (`init`, `dkg`), crypto (`crypto`), inter-node gRPC (`grpc`), auth (`auth`), chain reads (`chain`), share sealing (`seal`), TEE key fetch (`tee`) |
-| `proto/kms_cluster.proto` | inter-node protocol (DPRF partials, gossip, DKG rounds, reshare) |
+| `src/` | server (`main`/`server`), DKG lifecycle (`init`, `dkg`), crypto (`crypto`), the symmetric master K (`rss`, `kmaster`), inter-node gRPC (`grpc`), auth (`auth`), chain reads (`chain`), share sealing (`seal`), TEE key fetch (`tee`) |
+| `proto/kms_cluster.proto` | inter-node protocol (DPRF partials, gossip, DKG rounds, reshare, K) |
 | `docs/CLUSTER.md` | lifecycle & API guide: init / join / rejoin / derive / auth / refresh |
 | `docs/TESTNET_E2E.md` | real-TEE + testnet end-to-end runbook (deploy, node replacement, …) |
 | `deploy/` | deployment templates: per-node compose (kms + TLS + log shipping) and the central monitoring host |
 | `test/local-cluster/` | self-contained 3-node e2e harness (mock chain + mock TEE, builds from source) |
-| `examples/dprf_client.rs` | reference `/app-key` client (EIP-191 sign + ECIES decrypt) |
+| `examples/dprf_client.rs` | reference `/app-key` client (EIP-191 sign + hybrid / ECIES decrypt) |
 | `vendor/uint-zigzag` | in-tree std-only fork un-rotting a yanked transitive dep (`core2`) |
 
 ## Quick start
@@ -98,9 +112,9 @@ fresh genesis.
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `POST /app-key` | EIP-191 by a signer of the **requested** `app_id` | derive; response ECIES-encrypted to the caller |
-| `POST /refresh` | EIP-191 by the **app owner** (`Refresh:{ts}`) | proactive share rotation (needs all members healthy, single epoch) |
-| `GET /peers` | — | cluster view: `cluster_epoch`, `own_id`, `group_pubkey`, `leading_holders`, `recovery_threshold` |
+| `POST /app-key` | EIP-191 by a signer of the **requested** `app_id`, over the whole request (`request_signature`; taken once) | derive; every node asked for a partial checks the signed request too; response encrypted to the caller — hybrid (secp256k1 + ML-KEM-768) when it offers an ML-KEM key, else ECIES (docs/CLUSTER.md §4). `"version": 2` asks for a version-2 key (hybrid only); the response says which `version` it is |
+| `POST /refresh` | EIP-191 by the **app owner** (`Refresh:{ts}`; taken once) | proactive share rotation (needs all members healthy, single epoch) |
+| `GET /peers` | — | cluster view: `cluster_epoch`, `own_id`, `group_pubkey`, `leading_holders`, `recovery_threshold`; per peer `pq` (hybrid-capable), `full_signatures` and `k_check`, own `kem_pubkey_sha256` / `root_secret` / `k_capable` / `k_check`, and the `[pq]` and `[auth]` settings |
 | `GET /sealed-share` | — | latest sealed blob (ciphertext; for restart re-injection) |
 | `GET /health` | — | liveness — the process is serving. Says nothing about cluster state |
 | `GET /ready` | — | 200 only when this node holds a share and knows the group pubkey; 503 otherwise |
@@ -179,7 +193,8 @@ Other signals worth a rule:
 | Metric | Why |
 |---|---|
 | `count(count by (hash) (kms_group_pubkey_info)) > 1` | more than one master across the fleet — the cluster forked |
-| `kms_master_matches_baseline == 0` | this node's master changed since it first formed (fork, or an uncleaned re-genesis) |
+| `kms_master_matches_baseline == 0` | this node's master changed since it first formed (fork, or an uncleaned re-genesis), or the master is lost (no live node holds a share; no new master is made) |
+| `kms_k_matches_baseline == 0` | this node's K is not the one it first held, or K is lost (no live node holds it; no new K is made) — version-2 keys are at stake |
 | `kms_last_recovery_seconds` trending up | single-node recovery time is degrading — the committee's whole margin is spent in units of it (I8) |
 | `kms_shardless_seconds` climbing | recovery is not converging — the incident-review lesson is that this number, not "is the node up", is what runs away |
 | `kms_epoch_lag > 0` sustained | stranded on a stale polynomial, silently not contributing to derives |
@@ -210,6 +225,12 @@ says a fork exists, not who is right.)
 to the sealed share, and checks against it on every later formation. Written once and never
 overwritten automatically: a version that re-recorded the master whenever it changed would agree
 with itself forever and detect nothing. Changing it means a human deleting the file.
+
+While the file is there the node never runs a genesis. When every member is up and none holds a
+share — the master lost below `t` holders, or a whole committee restarted at once without its
+sealed records — each node logs `MASTER LOST — no live node holds a share` and
+`kms_master_matches_baseline` reads 0, instead of minting a new master that would silently change
+every key. A genesis needs every member, so one node keeping its baseline is enough to stop it.
 
 The baseline is plaintext (it is a public key) and independent of the sealed share on purpose.
 After a TEE identity change the sealed share can no longer be opened, so the node rejoins with no
@@ -242,8 +263,9 @@ is the common one — and nothing beyond that. Fleet-wide counting is what cover
 Every derive is logged, successful or not, with `result` distinguishing them:
 
 ```
-app-key issued   result=ok           app_id=… coordinator=3 epoch=9 servers=1,3 duration_ms=8
-app-key failed   result=bad_request  app_id=… error="bad request: invalid material hex"
+app-key issued   result=ok           app_id=… version=1 coordinator=3 epoch=9 servers=1,3 k_servers= duration_ms=8
+app-key issued   result=ok           app_id=… version=2 coordinator=1 epoch=9 servers=1,3 k_servers=1,2,3 duration_ms=58
+app-key failed   result=bad_request  app_id=… version=1 error="bad request: invalid material hex"
 ```
 
 `coordinator` is the node that collected the partials — the same `own_id` that `/peers` and the
@@ -266,9 +288,14 @@ caller identity is kept out of `/metrics` labels, where it would be world-readab
 - **Restart shardless nodes one at a time** (wait for `reshare recovery complete`) — concurrent
   rejoins are the one accepted-risk gap (#6).
 - **Refresh only when everyone is healthy** — it is proactive and can wait.
+- **K needs `t` live holders too.** A node that lost K recovers it from them; below `t`, K — and
+  every version-2 key — is gone. Every holder's `k_check` in `/peers` must be the same. A node
+  that has held K records it in `k.baseline` and never makes or joins a new one (docs/CLUSTER.md
+  §7); restart K holders one at a time, like share holders.
 - **On a re-genesis** (new master — deliberate, destructive): omit/clear all sealed-share blobs
-  **and delete `master.baseline`** on every node. A re-genesis legitimately mints a new master;
-  leaving the old baseline in place makes every node report `kms_master_matches_baseline 0`.
+  **and delete `master.baseline`** on every node. Until it is gone from every node no new master
+  is made: the nodes report `MASTER LOST` and `kms_master_matches_baseline 0` instead.
+  For a new K, likewise delete `k.baseline` on every node: until then no new K is made.
 
 ## Status / known limitations
 

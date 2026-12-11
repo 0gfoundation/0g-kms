@@ -1,3 +1,4 @@
+mod app_request;
 mod auth;
 mod chain;
 mod config;
@@ -5,12 +6,16 @@ mod crypto;
 mod dkg;
 mod error;
 mod grpc;
+mod hybrid_kem;
+mod envelope;
 mod init;
+mod kmaster;
 mod metrics;
 mod seal;
 mod server;
 mod tee;
 mod verifier;
+mod rss;
 
 use anyhow::{Context, Result};
 use tracing::info;
@@ -110,6 +115,7 @@ async fn main() -> Result<()> {
     // cluster never triggers genesis, so a restarted node can't silently mint a new master.
     grpc::start_gossip_task(state.clone());
     tokio::spawn(init::form_cluster(state.clone()));
+    tokio::spawn(kmaster::watchdog(state.clone()));
 
     let http_addr = config.server.bind.clone();
     let grpc_addr = config.server.grpc_bind.clone();
@@ -130,6 +136,8 @@ async fn main() -> Result<()> {
         let addr = grpc_addr.parse().expect("Invalid gRPC bind address");
         info!(bind = %grpc_addr, "gRPC server starting");
         tonic::transport::Server::builder()
+            // What signature-v2 covers: the request message as received (see auth.rs).
+            .layer(auth::BodyDigestLayer)
             .add_service(grpc::service(grpc_state))
             .serve(addr)
             .await

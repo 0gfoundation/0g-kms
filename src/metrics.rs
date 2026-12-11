@@ -82,6 +82,10 @@ pub struct Metrics {
     /// 1 = the live master matches the baseline recorded on first formation, 0 = it does NOT
     /// (the cluster forked, or a re-genesis minted a new master), -1 = no baseline on file yet.
     pub master_matches_baseline: AtomicI64,
+    /// The same for K: 1 = this node's K matches the K check value recorded when it first held
+    /// K, 0 = it does NOT, or K is lost (no live node holds it, and a genesis was refused),
+    /// -1 = no baseline on file (or no K yet).
+    pub k_matches_baseline: AtomicI64,
 
     // ── Recovery timing ───────────────────────────────────────────────────────
     /// Seconds the last transition from shardless to holding a share took. 0 = no such
@@ -147,6 +151,7 @@ impl Metrics {
             sealed_identity_mismatch: AtomicU64::new(0),
             share_path_writable: AtomicI64::new(-1),
             master_matches_baseline: AtomicI64::new(-1),
+            k_matches_baseline: AtomicI64::new(-1),
             last_recovery_seconds: AtomicU64::new(0),
             verifier_enabled: AtomicI64::new(0),
             verifier_allowed: AtomicU64::new(0),
@@ -228,8 +233,53 @@ const BASELINE_FILE: &str = "master.baseline";
 /// Where the baseline lives: alongside the sealed share, since that path is already required to
 /// be durable. `None` when no durable path is configured — then there is nothing to anchor to.
 pub fn baseline_path(sealed_share_path: Option<&str>) -> Option<String> {
+    sibling(sealed_share_path, BASELINE_FILE)
+}
+
+/// Filename of K's baseline: its check value, beside the master's.
+const K_BASELINE_FILE: &str = "k.baseline";
+
+/// Where K's baseline lives: beside the master's, for the same reason.
+pub fn k_baseline_path(sealed_share_path: Option<&str>) -> Option<String> {
+    sibling(sealed_share_path, K_BASELINE_FILE)
+}
+
+fn sibling(sealed_share_path: Option<&str>, name: &str) -> Option<String> {
     let p = std::path::Path::new(sealed_share_path?);
-    Some(p.with_file_name(BASELINE_FILE).to_string_lossy().into_owned())
+    Some(p.with_file_name(name).to_string_lossy().into_owned())
+}
+
+/// The K check value this node recorded when it first held K, if any (hex). While there is
+/// one, this node never runs or joins a K genesis: a new K would change every version-2 key,
+/// and the data under them would be lost.
+pub fn recorded_k_baseline(sealed_share_path: Option<&str>) -> Option<String> {
+    recorded(k_baseline_path(sealed_share_path), "K")
+}
+
+/// The master this node recorded when it first formed, if any (hex). While there is one, this
+/// node never runs a genesis: a new master would change every key, version 1 and 2 alike.
+pub fn recorded_master_baseline(sealed_share_path: Option<&str>) -> Option<String> {
+    recorded(baseline_path(sealed_share_path), "master")
+}
+
+fn recorded(path: Option<String>, what: &str) -> Option<String> {
+    let path = path?;
+    match crate::seal::read_blob_file(&path) {
+        Ok(v) => v,
+        Err(e) => {
+            // Unreadable is not "absent": treat it as recorded, so a genesis is refused.
+            tracing::warn!(error = %e, path = %path, "could not read the {what} baseline");
+            Some(String::new())
+        }
+    }
+}
+
+/// Record K's check value the first time this node holds K, and check it every later time, as
+/// [`check_master_baseline`] does for the master. Never overwritten automatically.
+pub fn check_k_baseline(sealed_share_path: Option<&str>, check: &[u8]) -> i64 {
+    let verdict = check_baseline(k_baseline_path(sealed_share_path), check, "K");
+    m().k_matches_baseline.store(verdict, Relaxed);
+    verdict
 }
 
 /// Record the master on first formation, and on every later formation check the live one
@@ -248,42 +298,49 @@ pub fn baseline_path(sealed_share_path: Option<&str>) -> Option<String> {
 /// Returns the verdict it stored (1 match / 0 mismatch / -1 unknown), so tests can assert on it
 /// without racing other tests over the process-wide metric.
 pub fn check_master_baseline(path: Option<&str>, live_master: &[u8]) -> i64 {
-    let Some(path) = baseline_path(path) else {
+    let verdict = check_baseline(baseline_path(path), live_master, "master");
+    m().master_matches_baseline.store(verdict, Relaxed);
+    verdict
+}
+
+fn check_baseline(path: Option<String>, live: &[u8], what: &str) -> i64 {
+    let Some(path) = path else {
         return -1; // no durable path configured — nothing to anchor against
     };
-    let live = hex::encode(live_master);
+    let live = hex::encode(live);
 
-    let verdict = match crate::seal::read_blob_file(&path) {
+    match crate::seal::read_blob_file(&path) {
         Ok(Some(recorded)) if recorded == live => 1,
         Ok(Some(recorded)) => {
             // Loud on purpose: either the cluster forked, or a re-genesis happened without the
             // baseline being cleared. Both need a human before this node serves another derive.
-            tracing::error!(
-                baseline = %recorded,
-                live = %live,
+            let msg = if what == "K" {
+                "K CHANGED — this node's K no longer matches the baseline recorded when it first \
+                 held K. Either the cluster forked, or a K genesis was run without clearing the \
+                 baseline. Version-2 keys derived now differ from those given before."
+            } else {
                 "MASTER CHANGED — this node's master no longer matches the baseline recorded when \
                  it first formed. Either the cluster forked, or a re-genesis was run without \
                  clearing the baseline. Do not assume derived keys are reproducible."
-            );
+            };
+            tracing::error!(baseline = %recorded, live = %live, "{msg}");
             0
         }
         Ok(None) => match crate::seal::write_blob_file(&path, &live) {
             Ok(()) => {
-                tracing::info!(master = %live, path = %path, "recorded master baseline");
+                tracing::info!(value = %live, path = %path, "recorded {what} baseline");
                 1
             }
             Err(e) => {
-                tracing::warn!(error = %e, "could not record master baseline");
+                tracing::warn!(error = %e, "could not record {what} baseline");
                 -1
             }
         },
         Err(e) => {
-            tracing::warn!(error = %e, "could not read master baseline");
+            tracing::warn!(error = %e, "could not read {what} baseline");
             -1
         }
-    };
-    m().master_matches_baseline.store(verdict, Relaxed);
-    verdict
+    }
 }
 
 #[cfg(test)]
@@ -333,6 +390,59 @@ mod baseline_tests {
     #[test]
     fn no_durable_path_means_no_anchor() {
         assert_eq!(check_master_baseline(None, b"master-one"), -1);
+        assert_eq!(k_baseline_path(None), None);
+        assert_eq!(recorded_k_baseline(None), None);
+        assert_eq!(check_k_baseline(None, &[1; 32]), -1);
+    }
+
+    #[test]
+    fn k_has_a_baseline_of_its_own_beside_the_masters() {
+        let share = tmp("k");
+        assert_eq!(
+            recorded_k_baseline(Some(&share)),
+            None,
+            "nothing recorded yet"
+        );
+        assert_eq!(check_k_baseline(Some(&share), &[1; 32]), 1, "first write");
+        assert_eq!(check_k_baseline(Some(&share), &[1; 32]), 1, "same K");
+        assert_eq!(
+            recorded_k_baseline(Some(&share)),
+            Some(hex::encode([1u8; 32]))
+        );
+        // Another K is reported, and the baseline keeps the first.
+        assert_eq!(check_k_baseline(Some(&share), &[2; 32]), 0, "another K");
+        assert_eq!(
+            recorded_k_baseline(Some(&share)),
+            Some(hex::encode([1u8; 32]))
+        );
+        // The master's baseline is a file of its own.
+        assert_ne!(baseline_path(Some(&share)), k_baseline_path(Some(&share)));
+        assert_eq!(check_master_baseline(Some(&share), b"master"), 1);
+        assert_eq!(
+            recorded_k_baseline(Some(&share)),
+            Some(hex::encode([1u8; 32]))
+        );
+    }
+
+    #[test]
+    fn the_masters_baseline_is_read_back_and_an_unreadable_one_counts_as_recorded() {
+        let share = tmp("master-read");
+        assert_eq!(recorded_master_baseline(Some(&share)), None, "never formed");
+        assert_eq!(recorded_master_baseline(None), None, "no durable path");
+        check_master_baseline(Some(&share), b"master-one");
+        assert_eq!(
+            recorded_master_baseline(Some(&share)),
+            Some(hex::encode(b"master-one"))
+        );
+
+        // A baseline that cannot be read must still stop a genesis: "unreadable" is not
+        // "never formed".
+        let odd = tmp("master-unreadable");
+        std::fs::create_dir(baseline_path(Some(&odd)).unwrap()).unwrap();
+        assert_eq!(recorded_master_baseline(Some(&odd)), Some(String::new()));
+        let odd_k = tmp("k-unreadable");
+        std::fs::create_dir(k_baseline_path(Some(&odd_k)).unwrap()).unwrap();
+        assert_eq!(recorded_k_baseline(Some(&odd_k)), Some(String::new()));
     }
 }
 
@@ -626,6 +736,16 @@ pub async fn render(state: &AppState) -> String {
          which is precisely when a rejoining node has no other memory of which cluster it was in.",
         "gauge",
         m.master_matches_baseline.load(Relaxed).to_string(),
+    );
+    g!(
+        "kms_k_matches_baseline",
+        "1 = K matches the K check value recorded when this node first held K, 0 = it does NOT \
+         (the cluster forked, or a K genesis ran without clearing the baseline) or K is lost (no \
+         live node holds it; participant 1 refused a new genesis), -1 = no baseline on file or no \
+         K yet. While a baseline is on file this node never runs or joins a K genesis, which \
+         would change every version-2 key.",
+        "gauge",
+        m.k_matches_baseline.load(Relaxed).to_string(),
     );
     g!(
         "kms_last_recovery_seconds",

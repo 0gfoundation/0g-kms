@@ -95,8 +95,10 @@ For the appId-isolation check, register a **second** probe app (`kms-derive-prob
 
 ## 4. Derivation
 
-The client signs with `$DERIVE_KEY` (whose address is the probe app's signer) and ECIES-decrypts
-the response, printing the 32-byte app key as hex.
+The client signs with `$DERIVE_KEY` (whose address is the probe app's signer), offers an
+ML-KEM key, and decrypts the response — hybrid from a node that speaks it, ECIES from an older
+one (`DPRF_CLIENT_ECIES=1` offers none) — printing the 32-byte app key as hex and the envelope
+it came in on stderr.
 
 ```bash
 A=$(run $N1 kms-derive-probe aabbccdd $DERIVE_KEY)   # baseline

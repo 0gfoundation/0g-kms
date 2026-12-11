@@ -10,8 +10,8 @@ use crate::{
     auth::verify_cluster_response,
     chain::get_signer_addresses,
     crypto::{
-        blsful_share_scalar, ecies_decrypt, gennaro_share_to_blsful, shard_signing_msg,
-        share_from_bytes, share_to_bytes, sign_request, split_master, DkgGroup, DkgScalar,
+        blsful_share_scalar, gennaro_share_to_blsful, shard_signing_msg, share_from_bytes,
+        share_to_bytes, split_master, DkgGroup, DkgScalar,
     },
     dkg::{run_session, SessionPeer},
     server::{AppState, ShardState},
@@ -100,12 +100,9 @@ pub async fn join_cluster(state: &AppState) -> Result<JoinResult> {
 
     info!(seeds = ?seeds, "Joining cluster — requesting shard from seeds");
 
-    let timestamp = chrono::Utc::now().timestamp();
-    let sig = sign_request(&state.signing_key.private_key, "RequestShard", timestamp)?;
-
     let mut any_reachable = false;
     for seed_url in seeds {
-        match request_shard_from_peer(seed_url, &sig, timestamp, state).await {
+        match request_shard_from_peer(seed_url, state).await {
             Ok(shard) => {
                 info!(peer = %seed_url, shard_index = shard.shard_index, "Shard received and stored");
                 *state.shard.write().await = Some(shard);
@@ -130,16 +127,11 @@ pub async fn join_cluster(state: &AppState) -> Result<JoinResult> {
 
 async fn request_shard_from_peer(
     peer_url: &str,
-    sig: &[u8],
-    timestamp: i64,
     state: &AppState,
 ) -> std::result::Result<ShardState, SeedError> {
-    use tonic::metadata::MetadataValue;
     use tonic::transport::Channel;
 
-    mod proto {
-        tonic::include_proto!("kms_cluster");
-    }
+    use crate::grpc::proto;
     use proto::kms_cluster_client::KmsClusterClient;
 
     // Connection-level failures (bad URL, connect refused/timeout) = Unreachable: the peer
@@ -154,17 +146,18 @@ async fn request_shard_from_peer(
     // which must never be mistaken for "empty cluster" and never trigger master regeneration.
     let mut client = KmsClusterClient::new(channel);
 
-    let mut request = tonic::Request::new(());
-    request.metadata_mut().insert(
-        "signature",
-        MetadataValue::try_from(hex::encode(sig))
-            .map_err(|e| SeedError::Declined(anyhow!("bad signature metadata: {}", e)))?,
-    );
-    request.metadata_mut().insert(
-        "timestamp",
-        MetadataValue::try_from(timestamp.to_string())
-            .map_err(|e| SeedError::Declined(anyhow!("bad timestamp metadata: {}", e)))?,
-    );
+    // A key for this request alone (see `envelope`): the share is sealed to it.
+    let (kem, offer) = crate::envelope::request_kem(&state.signing_key)
+        .map_err(|e| SeedError::Declined(anyhow!("cannot sign an ML-KEM key: {}", e)))?;
+    let request = crate::auth::signed_call(
+        &state.signing_key,
+        &state.config,
+        "RequestShard",
+        proto::ShardRequest {
+            caller_kem: Some(offer),
+        },
+    )
+    .map_err(|e| SeedError::Declined(anyhow!("cannot sign the request: {}", e)))?;
 
     let resp = client
         .request_shard(request)
@@ -197,8 +190,14 @@ async fn request_shard_from_peer(
         .await
         .map_err(|e| SeedError::Declined(anyhow!("shard response verification failed: {}", e)))?;
 
-    let shard_bytes = ecies_decrypt(&state.signing_key.private_key, &resp.ciphertext)
-        .map_err(|e| SeedError::Declined(anyhow!("ECIES decrypt failed: {}", e)))?;
+    let shard_bytes = crate::envelope::open_reply(
+        &state.signing_key,
+        &kem,
+        state.config.pq.require_cluster,
+        crate::envelope::CONTEXT_KMS_SHARD,
+        &resp.ciphertext,
+    )
+    .map_err(|e| SeedError::Declined(anyhow!("shard decrypt failed: {}", e)))?;
 
     Ok(ShardState {
         shard_index: resp.shard_index,
@@ -293,6 +292,7 @@ async fn assemble_participants(state: &AppState) -> Result<Option<Membership>> {
                     id,
                     grpc_url: info.grpc_url.clone(),
                     pubkey: info.pubkey.clone(),
+                    kem: info.kem.as_ref().map(|k| k.public_key.clone()),
                     epoch: info.epoch,
                 })
             }
@@ -314,7 +314,11 @@ async fn assemble_participants(state: &AppState) -> Result<Option<Membership>> {
 /// Resolve an explicit set of participant ids to `SessionPeer`s via nodeList + peer_table
 /// (excluding self and id 0). Used by the reshare dealer, whose session membership is the
 /// exact `{dealers} ∪ {recovering}` set from the request — not the full committee.
-async fn resolve_peers(state: &AppState, ids: &[u32], own_id: u32) -> Result<Vec<SessionPeer>> {
+pub(crate) async fn resolve_peers(
+    state: &AppState,
+    ids: &[u32],
+    own_id: u32,
+) -> Result<Vec<SessionPeer>> {
     let node_list = get_signer_addresses(
         &state.config.chain.rpc_url,
         &state.config.chain.contract_address,
@@ -336,6 +340,7 @@ async fn resolve_peers(state: &AppState, ids: &[u32], own_id: u32) -> Result<Vec
                 id,
                 grpc_url: info.grpc_url.clone(),
                 pubkey: info.pubkey.clone(),
+                kem: info.kem.as_ref().map(|k| k.public_key.clone()),
                 epoch: info.epoch,
             }),
             _ => return Err(anyhow!("reshare participant {} not discovered via gossip", id)),
@@ -374,42 +379,15 @@ pub fn sealed_share_path(state: &AppState) -> Option<String> {
 
 /// Store a freshly-obtained share + group pubkey, and emit the sealed base64 blob to the log
 /// (`SEALED_SHARE=<b64url>`) so the deploy pipeline can re-inject it via `KMS_SEALED_SHARE` on
-/// the next restart. The blob is ECIES-sealed to this node's own TEE key — safe to log.
+/// the next restart. The blob is sealed to this node's own TEE identity (`seal`) — safe to log.
 async fn store_share(state: &AppState, shard: ShardState, group_pubkey: Vec<u8>) {
-    match crate::crypto::pubkey_from_private(&state.signing_key.private_key) {
-        Ok(pk) => {
-            let rec = crate::seal::SealedShareV1::new(
-                shard.shard_index,
-                shard.epoch,
-                group_pubkey.clone(),
-                shard.shard_bytes.clone(),
-            );
-            match crate::seal::seal_b64(&pk, &rec) {
-                Ok(b64) => {
-                    // Capture channels for restart persistence: the log line and
-                    // GET /sealed-share (pipeline capture → env re-inject), plus — when
-                    // KMS_SEALED_SHARE_PATH points at a durable volume — an auto-persisted
-                    // file that a restart reloads with zero pipeline involvement.
-                    *state.sealed_share.write().await = Some(b64.clone());
-                    if let Some(path) = sealed_share_path(state) {
-                        if let Err(e) = crate::seal::write_blob_file(&path, &b64) {
-                            crate::metrics::inc(&crate::metrics::m().sealed_persist_fail);
-                            tracing::warn!(error = %e, "failed to persist sealed share to file");
-                        }
-                    }
-                    info!(epoch = shard.epoch, "SEALED_SHARE={}", b64);
-                }
-                Err(e) => {
-                    crate::metrics::inc(&crate::metrics::m().sealed_persist_fail);
-                    tracing::warn!(error = %e, "failed to seal share for persistence");
-                }
-            }
-        }
-        Err(e) => {
-            crate::metrics::inc(&crate::metrics::m().sealed_persist_fail);
-            tracing::warn!(error = %e, "failed to derive own pubkey for sealing");
-        }
-    }
+    let rec = crate::seal::SealedShareV1::new(
+        shard.shard_index,
+        shard.epoch,
+        group_pubkey.clone(),
+        shard.shard_bytes.clone(),
+    );
+    persist_sealed(state, &rec).await;
     // Anchor the master against the baseline recorded on first formation, and freeze how long
     // this node took to come back. Both go through here because this is the single point every
     // share adoption except the sealed fast path passes through.
@@ -417,6 +395,71 @@ async fn store_share(state: &AppState, shard: ShardState, group_pubkey: Vec<u8>)
     crate::metrics::note_share_acquired();
     *state.group_pubkey.write().await = Some(group_pubkey);
     *state.shard.write().await = Some(shard);
+}
+
+/// Seal `rec` for this node and publish it on every restart channel: the log line and
+/// GET /sealed-share (pipeline capture → env re-inject), plus — when KMS_SEALED_SHARE_PATH
+/// points at a durable volume — an auto-persisted file a restart reloads with zero pipeline
+/// involvement. This node's part of K, if any, goes in the same record (`seal`).
+async fn persist_sealed(state: &AppState, rec: &crate::seal::SealedShareV1) {
+    let mut rec = rec.clone();
+    rec.k = state.k.read().await.as_ref().map(|k| k.to_sealed());
+    let rec = &rec;
+    match crate::seal::seal_b64(&state.signing_key, rec, state.config.pq.require_cluster) {
+        Ok(b64) => {
+            *state.sealed_share.write().await = Some(b64.clone());
+            if let Some(path) = sealed_share_path(state) {
+                if let Err(e) = crate::seal::write_blob_file(&path, &b64) {
+                    crate::metrics::inc(&crate::metrics::m().sealed_persist_fail);
+                    tracing::warn!(error = %e, "failed to persist sealed share to file");
+                }
+            }
+            info!(epoch = rec.epoch, "SEALED_SHARE={}", b64);
+        }
+        Err(e) => {
+            crate::metrics::inc(&crate::metrics::m().sealed_persist_fail);
+            tracing::warn!(error = %e, "failed to seal share for persistence");
+        }
+    }
+}
+
+/// Re-seal the current share with the current K: after K changes while the share does not.
+pub(crate) async fn persist_current(state: &AppState) {
+    let shard = state.shard.read().await.clone();
+    let group_pubkey = state.group_pubkey.read().await.clone();
+    match (shard, group_pubkey) {
+        (Some(s), Some(gpk)) => {
+            let rec = crate::seal::SealedShareV1::new(s.shard_index, s.epoch, gpk, s.shard_bytes);
+            persist_sealed(state, &rec).await;
+        }
+        // K comes only after the share (kmaster::tick), so this is a race with a reshare
+        // swapping the share; the reshare's own store will seal K along with it.
+        _ => tracing::warn!("K changed while this node holds no share: sealed with the next share"),
+    }
+}
+
+/// Adopt the K a sealed record carried, if it is whole and for this committee. K has no
+/// epochs: a share too old to use still comes with a K that is current.
+async fn adopt_sealed_k(state: &AppState, rec: &crate::seal::SealedShareV1) {
+    let Some(sealed) = &rec.k else { return };
+    let cluster = &state.config.cluster;
+    match crate::kmaster::KState::from_sealed(sealed) {
+        Ok(k) if (k.n, k.t) != (cluster.total_nodes, cluster.threshold) => tracing::warn!(
+            sealed = format!("{} of {}", k.t, k.n),
+            "sealed K is for another committee shape — not adopted"
+        ),
+        Ok(k) if k.own_id != rec.shard_index => tracing::warn!(
+            "sealed K belongs to participant {}, the share to {} — not adopted",
+            k.own_id,
+            rec.shard_index
+        ),
+        Ok(k) => {
+            info!(k_check = %hex::encode(k.check), "reloaded K from the sealed record");
+            crate::metrics::check_k_baseline(sealed_share_path(state).as_deref(), &k.check);
+            *state.k.write().await = Some(std::sync::Arc::new(k));
+        }
+        Err(e) => tracing::warn!(error = %e, "sealed K is not whole — not adopted; will recover"),
+    }
 }
 
 /// Boot-time persistence: if `KMS_SEALED_SHARE` is set, unseal it with this node's TEE key and
@@ -454,7 +497,7 @@ async fn try_reload_sealed(state: &AppState) -> bool {
             }
         }
     };
-    let rec = match crate::seal::unseal_b64(&b64, &state.signing_key.private_key) {
+    let rec = match crate::seal::unseal_b64(&b64, &state.signing_key, state.config.pq.require_cluster) {
         Ok(Some(r)) => r,
         Ok(None) => {
             crate::metrics::inc(&crate::metrics::m().sealed_identity_mismatch);
@@ -467,6 +510,8 @@ async fn try_reload_sealed(state: &AppState) -> bool {
             return false;
         }
     };
+
+    adopt_sealed_k(state, &rec).await;
 
     // Freshness: don't adopt a share the cluster has already moved past. Give gossip a moment to
     // learn peers' epochs (own shard isn't loaded yet, so known_epoch = max peer epoch), then
@@ -492,8 +537,16 @@ async fn try_reload_sealed(state: &AppState) -> bool {
         shard_index = rec.shard_index,
         "reloaded sealed share from KMS_SEALED_SHARE (no rejoin needed)"
     );
-    // The adopted blob is also the current sealed share — expose it on /sealed-share.
-    *state.sealed_share.write().await = Some(b64.trim().to_string());
+    if state.signing_key.seal_key.is_some() && crate::seal::is_ecies_envelope(&b64) {
+        // Sealed before this node had a sealing key (an older KMS build, or tapp-server <
+        // 0.12.0): re-seal it in the symmetric envelope now rather than at the next share
+        // change, so the ECIES copy stops being the one that is logged and persisted.
+        info!("re-sealing the reloaded share in the symmetric envelope (v2)");
+        persist_sealed(state, &rec).await;
+    } else {
+        // The adopted blob is also the current sealed share — expose it on /sealed-share.
+        *state.sealed_share.write().await = Some(b64.trim().to_string());
+    }
     crate::metrics::check_master_baseline(sealed_share_path(state).as_deref(), &rec.master_id);
     crate::metrics::note_share_acquired();
     *state.group_pubkey.write().await = Some(rec.master_id);
@@ -505,6 +558,27 @@ async fn try_reload_sealed(state: &AppState) -> bool {
     true
 }
 
+/// Refuses a genesis on a node that has formed before. A new master changes every key, version
+/// 1 and 2 alike, and whatever was encrypted under the old ones could not be opened again. The
+/// master is lost for good only when fewer than t nodes hold shares; until then it comes back by
+/// recovery. Making a new master on purpose means removing `master.baseline` on every node
+/// first, along with the sealed shares (README, "On a re-genesis").
+fn refuse_genesis(state: &AppState) -> Result<()> {
+    match crate::metrics::recorded_master_baseline(sealed_share_path(state).as_deref()) {
+        Some(b) => Err(anyhow!(
+            "this node formed before (master.baseline {}): a genesis would make a new master and \
+             change every key, so none is run. Bring back nodes that hold shares, or, to make a \
+             new master on purpose, remove master.baseline on every node",
+            if b.is_empty() {
+                "unreadable"
+            } else {
+                &b[..b.len().min(16)]
+            }
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Run distributed genesis DKG: all N nodes jointly generate the master (no dealer). On
 /// success this node holds a share of the shared key and the cluster's group public key.
 async fn run_genesis(
@@ -514,6 +588,7 @@ async fn run_genesis(
     threshold: usize,
     total: usize,
 ) -> Result<()> {
+    refuse_genesis(state)?;
     let params = Parameters::<DkgGroup>::new(
         NonZeroUsize::new(threshold).ok_or_else(|| anyhow!("threshold must be > 0"))?,
         NonZeroUsize::new(total).ok_or_else(|| anyhow!("total_nodes must be > 0"))?,
@@ -585,8 +660,6 @@ async fn run_reshare_recovery(state: &AppState, m: Membership) -> Result<()> {
     dealer_ids.sort_unstable();
 
     // Trigger each live dealer to participate.
-    let ts = chrono::Utc::now().timestamp();
-    let sig = sign_request(&state.signing_key.private_key, "StartReshare", ts)?;
     for peer in &dealers {
         if let Err(e) = crate::grpc::send_start_reshare(
             &peer.grpc_url,
@@ -594,8 +667,8 @@ async fn run_reshare_recovery(state: &AppState, m: Membership) -> Result<()> {
             own_id,
             dealer_ids.clone(),
             new_epoch,
-            &sig,
-            ts,
+            &state.signing_key,
+            &state.config,
         )
         .await
         {
@@ -799,8 +872,6 @@ pub async fn trigger_refresh(state: &AppState) -> Result<()> {
     let session_id = format!("refresh:{}:{}:{}", state.config.tapp.app_id, new_epoch, nonce);
 
     // Tell every peer to join the refresh as a dealer (recovering_id = 0: pure refresh).
-    let ts = chrono::Utc::now().timestamp();
-    let sig = sign_request(&state.signing_key.private_key, "StartReshare", ts)?;
     for peer in &peers {
         if let Err(e) = crate::grpc::send_start_reshare(
             &peer.grpc_url,
@@ -808,8 +879,8 @@ pub async fn trigger_refresh(state: &AppState) -> Result<()> {
             0,
             dealer_ids.clone(),
             new_epoch,
-            &sig,
-            ts,
+            &state.signing_key,
+            &state.config,
         )
         .await
         {
@@ -877,6 +948,22 @@ pub async fn form_cluster(state: AppState) {
                 if !m.all_discovered {
                     info!("fresh cluster — waiting for all members before genesis DKG");
                     tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+                // The disaster gate's second half: a node that has formed before never makes a
+                // new master, even when no peer holds a share. A genesis needs every member, so
+                // one node refusing is enough to stop it.
+                if let Err(e) = refuse_genesis(&state) {
+                    if m.live_dealers().is_empty() {
+                        // Every member is up and none holds a share: the master is lost.
+                        tracing::error!(error = %e, "MASTER LOST — no live node holds a share");
+                        crate::metrics::m()
+                            .master_matches_baseline
+                            .store(0, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        tracing::warn!(error = %e, "no seed answered, though live peers hold shares");
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
                     continue;
                 }
                 info!(own_id = m.own_id, total = m.total, threshold = m.threshold, "fresh cluster — running genesis DKG");

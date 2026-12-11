@@ -34,6 +34,12 @@ pub enum KmsError {
 
     #[error("config error: {0}")]
     ConfigError(String),
+
+    /// The cluster cannot serve this yet, and retrying the same node will not change that soon
+    /// (a version-2 key before the cluster holds K). 409, so a client moves on rather than
+    /// retrying as it would a server error.
+    #[error("not available yet: {0}")]
+    NotReady(String),
 }
 
 impl IntoResponse for KmsError {
@@ -45,6 +51,7 @@ impl IntoResponse for KmsError {
             KmsError::AppNotFound(_) => (StatusCode::NOT_FOUND, self.to_string()),
             KmsError::BadRequest(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             KmsError::NotAttested(_) => (StatusCode::FORBIDDEN, self.to_string()),
+            KmsError::NotReady(_) => (StatusCode::CONFLICT, self.to_string()),
             KmsError::ChainError(_) | KmsError::CryptoError(_) | KmsError::ConfigError(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, self.to_string())
             }

@@ -4,24 +4,30 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use tonic::{Request, Response, Status};
 
 use crate::{
-    auth::{authenticate, verify_cluster_response},
+    auth::{authenticate, signed_call, verify_cluster_response},
     crypto::{
         dprf_message, dprf_partial, dprf_partial_signing_msg, dprf_sigma, dprf_verify,
-        ecies_decrypt, ecies_encrypt, shard_signing_msg, sigma_to_app_key,
-        partial_from_bytes, partial_to_bytes, share_from_bytes, sign_bytes, sign_request,
+        partial_from_bytes, partial_to_bytes, shard_signing_msg, share_from_bytes,
+        sigma_to_app_key, sign_bytes,
+    },
+    envelope::{
+        learn_kem, open_own, open_reply, own_kem_key, request_kem, seal_for, verified_kem_key,
+        CONTEXT_KMS_DKG_P2P,
+        CONTEXT_KMS_PARTIAL, CONTEXT_KMS_SHARD,
     },
     error::KmsError,
     server::{AppState, PeerInfo},
 };
 
-mod proto {
+pub(crate) mod proto {
     tonic::include_proto!("kms_cluster");
 }
 
 use proto::{
     kms_cluster_server::{KmsCluster, KmsClusterServer},
-    DkgRoundAck, DkgRoundMsg, DprfPartialRequest, EncryptedPartial, EncryptedShard, GossipRequest,
-    GossipResponse, NodeInfo, ReshareAck, ReshareRequest,
+    AppRequest, DkgRoundAck, DkgRoundMsg, DprfPartialRequest, EncryptedKPart, EncryptedPartial,
+    EncryptedShard, GossipRequest, GossipResponse, KGenesisAck, KGenesisRequest, KInfo, KemKey,
+    KPartialRequest, KSharesRequest, NodeInfo, ReshareAck, ReshareRequest, ShardRequest,
 };
 
 pub fn service(state: AppState) -> KmsClusterServer<KmsClusterService> {
@@ -43,8 +49,24 @@ impl KmsCluster for KmsClusterService {
         &self,
         request: Request<DprfPartialRequest>,
     ) -> Result<Response<EncryptedPartial>, Status> {
-        let ctx = authenticate(request.metadata(), "GetDprfPartial", &self.state.config).await?;
+        let ctx = authenticate(
+            request.metadata(),
+            request.extensions(),
+            "GetDprfPartial",
+            &self.state.config,
+        )
+        .await?;
         let req = request.into_inner();
+        // Only for a key an app asked for, and not for whichever key this caller names.
+        crate::app_request::check_forwarded(
+            &self.state,
+            &ctx,
+            &req.app_id,
+            &req.material,
+            req.app_request.as_ref(),
+            false,
+        )
+        .await?;
 
         let shard = self
             .state
@@ -64,15 +86,23 @@ impl KmsCluster for KmsClusterService {
             Status::internal("partial signing failed")
         })?;
 
-        let ciphertext = ecies_encrypt(&ctx.caller_pubkey, &partial_to_bytes(&partial))
-            .map_err(|e| {
-                tracing::error!(error = %e, "partial encryption failed");
-                Status::internal("encryption failed")
-            })?;
+        let caller_addr: [u8; 20] = ctx.caller_eth_addr.into();
+        let caller_kem = self.caller_kem(&caller_addr, req.caller_kem.as_ref()).await;
+        let ciphertext = seal_for(
+            &ctx.caller_pubkey,
+            caller_kem.as_deref(),
+            self.state.config.pq.require_cluster,
+            CONTEXT_KMS_PARTIAL,
+            &partial_to_bytes(&partial),
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "partial encryption failed");
+            Status::failed_precondition("encryption failed")
+        })?;
 
         // Sign the ciphertext (bound to caller + metadata) so the coordinator can verify the
-        // partial came from us unmodified — ECIES alone would let an attacker substitute it.
-        let caller_addr: [u8; 20] = ctx.caller_eth_addr.into();
+        // partial came from us unmodified — encryption to a public key alone would let an
+        // attacker substitute it.
         let msg = dprf_partial_signing_msg(&caller_addr, shard.shard_index, shard.epoch, &ciphertext);
         let signature = sign_bytes(&self.state.signing_key.private_key, &msg).map_err(|e| {
             tracing::error!(error = %e, "partial response signing failed");
@@ -90,9 +120,18 @@ impl KmsCluster for KmsClusterService {
     /// Return own shard encrypted for the caller.
     async fn get_shard_contribution(
         &self,
-        request: Request<()>,
+        request: Request<ShardRequest>,
     ) -> Result<Response<EncryptedShard>, Status> {
-        let ctx = authenticate(request.metadata(), "GetShardContribution", &self.state.config).await?;
+        let ctx = authenticate(
+            request.metadata(),
+            request.extensions(),
+            "GetShardContribution",
+            &self.state.config,
+        )
+        .await?;
+        let req = request.into_inner();
+        let caller_addr: [u8; 20] = ctx.caller_eth_addr.into();
+        let caller_kem = self.caller_kem(&caller_addr, req.caller_kem.as_ref()).await;
 
         let shard = self
             .state
@@ -102,13 +141,18 @@ impl KmsCluster for KmsClusterService {
             .clone()
             .ok_or_else(|| Status::unavailable("node not initialized"))?;
 
-        let ciphertext = ecies_encrypt(&ctx.caller_pubkey, &shard.shard_bytes)
-            .map_err(|e| {
-                tracing::error!(error = %e, "shard encryption failed");
-                Status::internal("encryption failed")
-            })?;
+        let ciphertext = seal_for(
+            &ctx.caller_pubkey,
+            caller_kem.as_deref(),
+            self.state.config.pq.require_cluster,
+            CONTEXT_KMS_SHARD,
+            &shard.shard_bytes,
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "shard encryption failed");
+            Status::failed_precondition("encryption failed")
+        })?;
 
-        let caller_addr: [u8; 20] = ctx.caller_eth_addr.into();
         let msg = shard_signing_msg("GetShardContribution", &caller_addr, shard.shard_index, &ciphertext);
         let signature = sign_bytes(&self.state.signing_key.private_key, &msg).map_err(|e| {
             tracing::error!(error = %e, "shard response signing failed");
@@ -125,11 +169,23 @@ impl KmsCluster for KmsClusterService {
     /// Assign and return the shard that belongs to the caller.
     async fn request_shard(
         &self,
-        request: Request<()>,
+        request: Request<ShardRequest>,
     ) -> Result<Response<EncryptedShard>, Status> {
-        let ctx = authenticate(request.metadata(), "RequestShard", &self.state.config).await?;
+        let ctx = authenticate(
+            request.metadata(),
+            request.extensions(),
+            "RequestShard",
+            &self.state.config,
+        )
+        .await?;
+        let req = request.into_inner();
+        let caller_addr: [u8; 20] = ctx.caller_eth_addr.into();
+        let caller_kem = self.caller_kem(&caller_addr, req.caller_kem.as_ref()).await;
 
-        if let Some(shard) = self.try_assign_init_shard(&ctx.caller_pubkey).await? {
+        if let Some(shard) = self
+            .try_assign_init_shard(&ctx.caller_pubkey, caller_kem.as_deref())
+            .await?
+        {
             return Ok(Response::new(shard));
         }
 
@@ -152,7 +208,13 @@ impl KmsCluster for KmsClusterService {
         &self,
         request: Request<GossipRequest>,
     ) -> Result<Response<GossipResponse>, Status> {
-        let ctx = authenticate(request.metadata(), "Gossip", &self.state.config).await?;
+        let ctx = authenticate(
+            request.metadata(),
+            request.extensions(),
+            "Gossip",
+            &self.state.config,
+        )
+        .await?;
 
         let req = request.into_inner();
 
@@ -163,6 +225,19 @@ impl KmsCluster for KmsClusterService {
                 let addr_bytes: [u8; 20] = ctx.caller_eth_addr.into();
                 let mut table = self.state.peer_table.write().await;
                 let is_new = !table.contains_key(&addr_bytes);
+                // What we knew of its ML-KEM key carries over: this push only replaces it with
+                // a later one, or retires it if the node now sends none (see learn_kem).
+                let (mut kem, mut kem_floor) = table
+                    .get(&addr_bytes)
+                    .map(|p| (p.kem.clone(), p.kem_floor))
+                    .unwrap_or((None, 0));
+                learn_kem(
+                    &mut kem,
+                    &mut kem_floor,
+                    verified_kem_key(&addr_bytes, info.kem.as_ref()),
+                    true,
+                    now.max(0) as u64,
+                );
                 // Store the caller's pubkey recovered from their signature (authoritative),
                 // not a self-reported field.
                 table.insert(
@@ -173,6 +248,11 @@ impl KmsCluster for KmsClusterService {
                         pubkey: ctx.caller_pubkey.clone(),
                         epoch: info.epoch,
                         group_pubkey: info.group_pubkey.clone(),
+                        kem,
+                        kem_floor,
+                        // Its own word on K, straight from it: a push without the field is a
+                        // node that cannot hold K.
+                        k: info.k.map(|k| k.check),
                     },
                 );
                 if is_new {
@@ -194,6 +274,11 @@ impl KmsCluster for KmsClusterService {
                 pubkey: info.pubkey.clone(),
                 epoch: info.epoch,
                 group_pubkey: info.group_pubkey.clone(),
+                // Relayed as-is, its owner's signature with it: the receiver verifies it
+                // against the owner, not against us.
+                kem: info.kem.clone(),
+                // Not relayed: a receiver takes a node's K state from that node alone.
+                k: None,
             })
             .collect();
 
@@ -210,14 +295,73 @@ impl KmsCluster for KmsClusterService {
         // Authenticate: sender must be a current on-chain node. (Hardening TODO: bind
         // msg.from_index to the caller's nodeList position; gennaro's per-round commitment
         // checks already reject a message routed under the wrong identity.)
-        let _ctx = authenticate(request.metadata(), "DkgRound", &self.state.config).await?;
+        let ctx = authenticate(
+            request.metadata(),
+            request.extensions(),
+            "DkgRound",
+            &self.state.config,
+        )
+        .await?;
         let msg = request.into_inner();
+
+        // A K session has no gennaro checks behind it: the sender must be the node it says.
+        let k_session = crate::kmaster::is_k_session(&msg.session_id);
+        if k_session {
+            let caller: [u8; 20] = ctx.caller_eth_addr.into();
+            let id = crate::kmaster::participant_id(&self.state.config, &caller)
+                .await
+                .map_err(|e| Status::permission_denied(e.to_string()))?;
+            if id != msg.from_index {
+                return Err(Status::permission_denied(format!(
+                    "participant {id} sent a K round message as {}",
+                    msg.from_index
+                )));
+            }
+        }
 
         let p2p = if msg.p2p.is_empty() {
             Vec::new()
+        } else if k_session {
+            // Sub-keys of K: only ever to the key this node announced for the session.
+            let session_kem = self
+                .state
+                .dkg_sessions
+                .read()
+                .await
+                .get(&msg.session_id)
+                .and_then(|s| s.kem.clone())
+                .ok_or_else(|| Status::failed_precondition("no session key for this K session"))?;
+            open_reply(
+                &self.state.signing_key,
+                &session_kem,
+                true,
+                crate::kmaster::CONTEXT_KMS_K_P2P,
+                &msg.p2p,
+            )
+            .map_err(|e| {
+                tracing::error!(session = %msg.session_id, from = msg.from_index, error = %e, "K p2p decrypt failed");
+                Status::internal("p2p decrypt failed")
+            })?
         } else {
-            ecies_decrypt(&self.state.signing_key.private_key, &msg.p2p).map_err(|e| {
-                tracing::error!(error = %e, "dkg p2p decrypt failed");
+            // A round-1 share is sealed to the key this node announced for the session in
+            // round 0. With no such key — this node is not in the session yet — it can only
+            // be ECIES from a peer that predates ML-KEM keys, which `open_own` takes unless
+            // [pq] require_cluster refuses it.
+            let session_kem = self
+                .state
+                .dkg_sessions
+                .read()
+                .await
+                .get(&msg.session_id)
+                .and_then(|s| s.kem.clone());
+            let require_pq = self.state.config.pq.require_cluster;
+            let node = &self.state.signing_key;
+            match session_kem {
+                Some(kem) => open_reply(node, &kem, require_pq, CONTEXT_KMS_DKG_P2P, &msg.p2p),
+                None => open_own(node, require_pq, CONTEXT_KMS_DKG_P2P, &msg.p2p),
+            }
+            .map_err(|e| {
+                tracing::error!(session = %msg.session_id, from = msg.from_index, error = %e, "dkg p2p decrypt failed");
                 Status::internal("p2p decrypt failed")
             })?
         };
@@ -240,7 +384,13 @@ impl KmsCluster for KmsClusterService {
         &self,
         request: Request<ReshareRequest>,
     ) -> Result<Response<ReshareAck>, Status> {
-        let _ctx = authenticate(request.metadata(), "StartReshare", &self.state.config).await?;
+        let _ctx = authenticate(
+            request.metadata(),
+            request.extensions(),
+            "StartReshare",
+            &self.state.config,
+        )
+        .await?;
         let req = request.into_inner();
 
         // We can only deal if we hold a share.
@@ -269,14 +419,159 @@ impl KmsCluster for KmsClusterService {
 
         Ok(Response::new(ReshareAck {}))
     }
+
+    /// This node's answers for a v2 derivation, sealed to the caller's per-request ML-KEM key.
+    async fn get_k_partial(
+        &self,
+        request: Request<KPartialRequest>,
+    ) -> Result<Response<EncryptedKPart>, Status> {
+        let ctx = authenticate(
+            request.metadata(),
+            request.extensions(),
+            "GetKPartial",
+            &self.state.config,
+        )
+        .await?;
+        let req = request.into_inner();
+        crate::app_request::check_forwarded(
+            &self.state,
+            &ctx,
+            &req.app_id,
+            &req.material,
+            req.app_request.as_ref(),
+            true,
+        )
+        .await?;
+        let caller: [u8; 20] = ctx.caller_eth_addr.into();
+        let kem = request_kem_of(&caller, req.caller_kem.as_ref())?;
+        if self.state.k.read().await.is_none() {
+            return Err(Status::unavailable("this node holds no K"));
+        }
+        let (ciphertext, from_id, signature) = crate::kmaster::answer_partial(
+            &self.state,
+            &caller,
+            &ctx.caller_pubkey,
+            &kem,
+            &req.app_id,
+            &req.material,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "K partial failed");
+            Status::internal("K partial failed")
+        })?;
+        Ok(Response::new(EncryptedKPart { ciphertext, from_id, signature }))
+    }
+
+    /// A node that lost K gets back the sub-keys it shares with this one.
+    async fn get_k_shares(
+        &self,
+        request: Request<KSharesRequest>,
+    ) -> Result<Response<EncryptedKPart>, Status> {
+        let ctx = authenticate(
+            request.metadata(),
+            request.extensions(),
+            "GetKShares",
+            &self.state.config,
+        )
+        .await?;
+        let req = request.into_inner();
+        let caller: [u8; 20] = ctx.caller_eth_addr.into();
+        let kem = request_kem_of(&caller, req.caller_kem.as_ref())?;
+        if self.state.k.read().await.is_none() {
+            return Err(Status::unavailable("this node holds no K"));
+        }
+        let (ciphertext, from_id, signature) =
+            crate::kmaster::answer_shares(&self.state, &caller, &ctx.caller_pubkey, &kem)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "K shares refused");
+                    Status::failed_precondition(e)
+                })?;
+        Ok(Response::new(EncryptedKPart { ciphertext, from_id, signature }))
+    }
+
+    /// Join a K genesis that participant 1 started. Runs in the background, like a reshare.
+    async fn start_k_genesis(
+        &self,
+        request: Request<KGenesisRequest>,
+    ) -> Result<Response<KGenesisAck>, Status> {
+        let _ctx = authenticate(
+            request.metadata(),
+            request.extensions(),
+            "StartKGenesis",
+            &self.state.config,
+        )
+        .await?;
+        let req = request.into_inner();
+        if !crate::kmaster::valid_genesis_session(&self.state.config.tapp.app_id, &req.session_id) {
+            return Err(Status::invalid_argument("not a K genesis session of this cluster"));
+        }
+        // The disaster gate, K's own: a node that holds K never joins a genesis.
+        if self.state.k.read().await.is_some() {
+            return Err(Status::failed_precondition("this node already holds K"));
+        }
+        crate::kmaster::refuse_genesis(&self.state)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        if !crate::kmaster::capable(&self.state) {
+            return Err(Status::failed_precondition("this node cannot hold K"));
+        }
+        let busy = self
+            .state
+            .k_busy
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| Status::unavailable("a K session is already running here"))?;
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            let _busy = busy;
+            if let Err(e) = crate::kmaster::run_genesis(&state, &req.session_id).await {
+                tracing::error!(error = %e, "K genesis failed");
+            }
+        });
+        Ok(Response::new(KGenesisAck {}))
+    }
+}
+
+/// The ML-KEM key a request for K material offers, verified against its sender. Required:
+/// what K answers goes only to a key made for the request, never to a standing one or ECIES.
+fn request_kem_of(caller: &[u8; 20], offered: Option<&KemKey>) -> Result<Vec<u8>, Status> {
+    verified_kem_key(caller, offered)
+        .map(|k| k.public_key)
+        .ok_or_else(|| Status::failed_precondition("K is sent only to an ML-KEM key the request offers"))
 }
 
 impl KmsClusterService {
+    /// The caller's ML-KEM key: the one its request carries, signed by the caller — else the
+    /// standing key gossip taught us. `None` for a caller that has none (it predates them).
+    ///
+    /// The standing key only while `[pq] require_cluster` is off. The request signature does
+    /// not cover the body, so whoever can alter a request can strip its key; answered to the
+    /// standing key, the answer would open for whoever takes that node later. Under
+    /// `require_cluster` every node sends a key with each request, and one without gets
+    /// `None` here, which `seal_for` then refuses.
+    async fn caller_kem(&self, caller: &[u8; 20], in_request: Option<&KemKey>) -> Option<Vec<u8>> {
+        if let Some(k) = verified_kem_key(caller, in_request) {
+            return Some(k.public_key);
+        }
+        if self.state.config.pq.require_cluster {
+            return None;
+        }
+        self.state
+            .peer_table
+            .read()
+            .await
+            .get(caller)
+            .and_then(|p| p.kem.as_ref())
+            .map(|k| k.public_key.clone())
+    }
+
     /// Init mode: if pending_shards exists, find the shard for the caller by
     /// their position in the on-chain nodeList and return it encrypted.
     async fn try_assign_init_shard(
         &self,
         caller_pubkey: &[u8],
+        caller_kem: Option<&[u8]>,
     ) -> Result<Option<EncryptedShard>, Status> {
         let pending = self.state.pending_shards.read().await;
         let shards = match pending.as_ref() {
@@ -309,9 +604,16 @@ impl KmsClusterService {
                 Status::internal("no shard available")
             })?;
 
-        let ciphertext = ecies_encrypt(caller_pubkey, shard_bytes).map_err(|e| {
+        let ciphertext = seal_for(
+            caller_pubkey,
+            caller_kem,
+            self.state.config.pq.require_cluster,
+            CONTEXT_KMS_SHARD,
+            shard_bytes,
+        )
+        .map_err(|e| {
             tracing::error!(error = %e, "init-shard encryption failed");
-            Status::internal("encryption failed")
+            Status::failed_precondition("encryption failed")
         })?;
 
         let addr_bytes: [u8; 20] = caller_addr.into();
@@ -354,13 +656,10 @@ pub async fn get_dprf_partial(
     peer_url: &str,
     app_id: &str,
     material: &[u8],
-    sig: &[u8],
-    timestamp: i64,
-    own_private_key: &[u8; 32],
-    own_eth_addr: &[u8; 20],
+    app_request: &AppRequest,
+    own: &crate::tee::NodeKey,
     config: &crate::config::Config,
 ) -> anyhow::Result<(u32, Vec<u8>, u64)> {
-    use tonic::metadata::MetadataValue;
     use tonic::transport::Channel;
 
     // Bound both the TCP connect and each request so an unreachable/black-hole peer
@@ -374,31 +673,33 @@ pub async fn get_dprf_partial(
 
     let mut client = proto::kms_cluster_client::KmsClusterClient::new(channel);
 
-    let mut request = Request::new(DprfPartialRequest {
-        app_id: app_id.to_string(),
-        material: material.to_vec(),
-    });
-    request.metadata_mut().insert(
-        "signature",
-        MetadataValue::try_from(hex::encode(sig))?,
-    );
-    request.metadata_mut().insert(
-        "timestamp",
-        MetadataValue::try_from(timestamp.to_string())?,
-    );
+    // A key for this request alone, not the node's standing one (see `envelope`): the partial
+    // is sealed to it and it goes when this function returns.
+    let (kem, offer) = request_kem(own)?;
+    let request = signed_call(
+        own,
+        config,
+        "GetDprfPartial",
+        DprfPartialRequest {
+            app_id: app_id.to_string(),
+            material: material.to_vec(),
+            caller_kem: Some(offer),
+            app_request: Some(app_request.clone()),
+        },
+    )?;
 
     let resp = client.get_dprf_partial(request).await?.into_inner();
 
     // Verify origin + integrity BEFORE decrypting: the signer must be a registered node and
     // the signature must cover this exact ciphertext/metadata bound to us. Without this an
     // active attacker could substitute a ciphertext we would decrypt into an attacker value.
-    let signing_msg = dprf_partial_signing_msg(own_eth_addr, resp.shard_index, resp.epoch, &resp.ciphertext);
+    let signing_msg = dprf_partial_signing_msg(&own.eth_address, resp.shard_index, resp.epoch, &resp.ciphertext);
     verify_cluster_response(&signing_msg, &resp.signature, config)
         .await
         .map_err(|e| anyhow::anyhow!("partial response verification failed: {}", e))?;
 
-    let partial_bytes = ecies_decrypt(own_private_key, &resp.ciphertext)
-        .map_err(|e| anyhow::anyhow!("ECIES decrypt failed: {}", e))?;
+    let partial_bytes = open_reply(own, &kem, config.pq.require_cluster, CONTEXT_KMS_PARTIAL, &resp.ciphertext)
+        .map_err(|e| anyhow::anyhow!("partial decrypt failed: {}", e))?;
 
     Ok((resp.shard_index, partial_bytes, resp.epoch))
 }
@@ -413,28 +714,26 @@ pub async fn send_dkg_round(
     from_index: u32,
     broadcast: Vec<u8>,
     p2p: Vec<u8>,
-    sig: &[u8],
-    timestamp: i64,
+    own: &crate::tee::NodeKey,
+    config: &crate::config::Config,
 ) -> anyhow::Result<()> {
-    use tonic::metadata::MetadataValue;
     use tonic::transport::Channel;
 
     let channel = Channel::from_shared(peer_url.to_string())?.connect().await?;
     let mut client = proto::kms_cluster_client::KmsClusterClient::new(channel);
 
-    let mut request = Request::new(DkgRoundMsg {
-        session_id: session_id.to_string(),
-        round,
-        from_index,
-        broadcast,
-        p2p,
-    });
-    request
-        .metadata_mut()
-        .insert("signature", MetadataValue::try_from(hex::encode(sig))?);
-    request
-        .metadata_mut()
-        .insert("timestamp", MetadataValue::try_from(timestamp.to_string())?);
+    let request = signed_call(
+        own,
+        config,
+        "DkgRound",
+        DkgRoundMsg {
+            session_id: session_id.to_string(),
+            round,
+            from_index,
+            broadcast,
+            p2p,
+        },
+    )?;
 
     client.dkg_round(request).await?;
     Ok(())
@@ -447,10 +746,9 @@ pub async fn send_start_reshare(
     recovering_id: u32,
     dealer_ids: Vec<u32>,
     epoch: u64,
-    sig: &[u8],
-    timestamp: i64,
+    own: &crate::tee::NodeKey,
+    config: &crate::config::Config,
 ) -> anyhow::Result<()> {
-    use tonic::metadata::MetadataValue;
     use tonic::transport::Channel;
 
     let channel = Channel::from_shared(peer_url.to_string())?
@@ -460,18 +758,17 @@ pub async fn send_start_reshare(
         .await?;
     let mut client = proto::kms_cluster_client::KmsClusterClient::new(channel);
 
-    let mut request = Request::new(ReshareRequest {
-        session_id: session_id.to_string(),
-        recovering_id,
-        dealer_ids,
-        epoch,
-    });
-    request
-        .metadata_mut()
-        .insert("signature", MetadataValue::try_from(hex::encode(sig))?);
-    request
-        .metadata_mut()
-        .insert("timestamp", MetadataValue::try_from(timestamp.to_string())?);
+    let request = signed_call(
+        own,
+        config,
+        "StartReshare",
+        ReshareRequest {
+            session_id: session_id.to_string(),
+            recovering_id,
+            dealer_ids,
+            epoch,
+        },
+    )?;
 
     client.start_reshare(request).await?;
     Ok(())
@@ -498,12 +795,15 @@ pub struct DeriveTrace {
     /// 1-based shard indices whose partial went into the combine, including this node's own.
     /// Sorted. Its length is how much slack the derive had over `threshold`.
     pub servers: Vec<u32>,
+    /// Version 2 only: the participant ids whose K answers went in, including this node's.
+    pub k_servers: Vec<u32>,
 }
 
 pub async fn collect_and_dprf(
     state: &AppState,
     app_id: &str,
     material: &[u8],
+    app_request: &AppRequest,
 ) -> Result<([u8; 32], DeriveTrace), KmsError> {
     let own = state
         .shard
@@ -518,10 +818,6 @@ pub async fn collect_and_dprf(
     let msg = dprf_message(app_id, material);
     let own_partial =
         dprf_partial(&own_share, &msg).map_err(|e| KmsError::CryptoError(e.to_string()))?;
-
-    let timestamp = chrono::Utc::now().timestamp();
-    let sig = sign_request(&state.signing_key.private_key, "GetDprfPartial", timestamp)
-        .map_err(|e| KmsError::CryptoError(e.to_string()))?;
 
     let threshold = state.config.cluster.threshold as usize;
 
@@ -561,10 +857,8 @@ pub async fn collect_and_dprf(
                 url,
                 app_id,
                 material,
-                &sig,
-                timestamp,
-                &state.signing_key.private_key,
-                &state.signing_key.eth_address,
+                app_request,
+                &state.signing_key,
                 &state.config,
             )
         })
@@ -629,7 +923,7 @@ pub async fn collect_and_dprf(
     servers.sort_unstable();
     Ok((
         sigma_to_app_key(&sigma),
-        DeriveTrace { coordinator: own.shard_index, epoch, servers },
+        DeriveTrace { coordinator: own.shard_index, epoch, servers, k_servers: Vec::new() },
     ))
 }
 
@@ -676,18 +970,17 @@ async fn gossip_round(state: &AppState) {
         return;
     }
 
-    let timestamp = chrono::Utc::now().timestamp();
-    let sig = match sign_request(&state.signing_key.private_key, "Gossip", timestamp) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!("gossip sign failed: {}", e);
-            return;
-        }
-    };
-
     let self_eth_addr = hex::encode(state.signing_key.eth_address);
     let self_epoch = state.shard.read().await.as_ref().map(|s| s.epoch).unwrap_or(0);
     let self_gpk = state.group_pubkey.read().await.clone().unwrap_or_default();
+    let self_kem = match own_kem_key(&state.signing_key) {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!("gossip: cannot sign own ML-KEM key: {}", e);
+            return;
+        }
+    };
+    let self_k = crate::kmaster::own_info(state).await;
 
     for target in &targets {
         match push_gossip(
@@ -696,8 +989,10 @@ async fn gossip_round(state: &AppState) {
             &self_eth_addr,
             self_epoch,
             &self_gpk,
-            &sig,
-            timestamp,
+            &self_kem,
+            self_k.as_ref(),
+            &state.signing_key,
+            &state.config,
         )
         .await
         {
@@ -726,6 +1021,18 @@ async fn gossip_round(state: &AppState) {
                         Ok(bytes) if bytes.len() == 20 => {
                             let mut key = [0u8; 20];
                             key.copy_from_slice(&bytes);
+                            // Relayed, but signed by the peer itself: whoever passed it on
+                            // could not have made it up.
+                            let kem = verified_kem_key(&key, peer.kem.as_ref());
+                            // The secp256k1 key is relayed bare, so take it only if it is the
+                            // key of the address it is listed under — else a relay (or anyone
+                            // on the plaintext gRPC path) could have shares encrypted to its own.
+                            let pubkey_ok = !peer.pubkey.is_empty()
+                                && crate::auth::eth_address_from_pubkey(&peer.pubkey).0 == key;
+                            if !peer.pubkey.is_empty() && !pubkey_ok {
+                                tracing::warn!(eth_addr = %peer.eth_addr, "gossip: relayed pubkey does not match its address — ignored");
+                            }
+                            let now_u = now.max(0) as u64;
                             table
                                 .entry(key)
                                 .and_modify(|e| {
@@ -735,7 +1042,7 @@ async fn gossip_round(state: &AppState) {
                                     // mesh keeps re-advertising a dead node and it never
                                     // expires (a dead peer would keep being picked as a
                                     // reshare dealer and stall every session).
-                                    if !peer.pubkey.is_empty() {
+                                    if pubkey_ok {
                                         e.pubkey = peer.pubkey.clone();
                                     }
                                     // Epoch is monotonic per node; take the larger so a stale
@@ -747,6 +1054,7 @@ async fn gossip_round(state: &AppState) {
                                     if !peer.group_pubkey.is_empty() {
                                         e.group_pubkey = peer.group_pubkey.clone();
                                     }
+                                    learn_kem(&mut e.kem, &mut e.kem_floor, kem.clone(), false, now_u);
                                 })
                                 .or_insert_with(|| {
                                     tracing::info!(peer_url = %peer.grpc_url, "gossip: discovered new peer");
@@ -755,9 +1063,13 @@ async fn gossip_round(state: &AppState) {
                                         // Known via relay only — not yet seen alive by US.
                                         // We'll push to it next round; success bumps this.
                                         last_seen: 0,
-                                        pubkey: peer.pubkey.clone(),
+                                        pubkey: if pubkey_ok { peer.pubkey.clone() } else { Vec::new() },
                                         epoch: peer.epoch,
                                         group_pubkey: peer.group_pubkey.clone(),
+                                        kem: kem.clone(),
+                                        kem_floor: 0,
+                                        // Until it pushes to us itself.
+                                        k: None,
                                     }
                                 });
                         }
@@ -786,10 +1098,11 @@ async fn push_gossip(
     self_eth_addr: &str,
     self_epoch: u64,
     self_group_pubkey: &[u8],
-    sig: &[u8],
-    timestamp: i64,
+    self_kem: &KemKey,
+    self_k: Option<&KInfo>,
+    own: &crate::tee::NodeKey,
+    config: &crate::config::Config,
 ) -> anyhow::Result<Vec<NodeInfo>> {
-    use tonic::metadata::MetadataValue;
     use tonic::transport::Channel;
 
     let channel = Channel::from_shared(peer_url.to_string())?
@@ -800,25 +1113,24 @@ async fn push_gossip(
 
     let mut client = proto::kms_cluster_client::KmsClusterClient::new(channel);
 
-    let mut request = Request::new(GossipRequest {
-        // pubkey left empty: the responder authoritatively records our pubkey by recovering
-        // it from the request signature (see the gossip handler), not from this field.
-        self_info: Some(NodeInfo {
-            grpc_url: self_url.to_string(),
-            eth_addr: self_eth_addr.to_string(),
-            pubkey: Vec::new(),
-            epoch: self_epoch,
-            group_pubkey: self_group_pubkey.to_vec(),
-        }),
-    });
-    request.metadata_mut().insert(
-        "signature",
-        MetadataValue::try_from(hex::encode(sig))?,
-    );
-    request.metadata_mut().insert(
-        "timestamp",
-        MetadataValue::try_from(timestamp.to_string())?,
-    );
+    let request = signed_call(
+        own,
+        config,
+        "Gossip",
+        GossipRequest {
+            // pubkey left empty: the responder authoritatively records our pubkey by recovering
+            // it from the request signature (see the gossip handler), not from this field.
+            self_info: Some(NodeInfo {
+                grpc_url: self_url.to_string(),
+                eth_addr: self_eth_addr.to_string(),
+                pubkey: Vec::new(),
+                epoch: self_epoch,
+                group_pubkey: self_group_pubkey.to_vec(),
+                kem: Some(self_kem.clone()),
+                k: self_k.cloned(),
+            }),
+        },
+    )?;
 
     let resp = client.gossip(request).await?.into_inner();
     Ok(resp.peers)
