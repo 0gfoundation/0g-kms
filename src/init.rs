@@ -455,6 +455,7 @@ async fn adopt_sealed_k(state: &AppState, rec: &crate::seal::SealedShareV1) {
         ),
         Ok(k) => {
             info!(k_check = %hex::encode(k.check), "reloaded K from the sealed record");
+            crate::metrics::check_k_baseline(sealed_share_path(state).as_deref(), &k.check);
             *state.k.write().await = Some(std::sync::Arc::new(k));
         }
         Err(e) => tracing::warn!(error = %e, "sealed K is not whole — not adopted; will recover"),

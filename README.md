@@ -194,6 +194,7 @@ Other signals worth a rule:
 |---|---|
 | `count(count by (hash) (kms_group_pubkey_info)) > 1` | more than one master across the fleet — the cluster forked |
 | `kms_master_matches_baseline == 0` | this node's master changed since it first formed (fork, or an uncleaned re-genesis) |
+| `kms_k_matches_baseline == 0` | this node's K is not the one it first held, or K is lost (no live node holds it; no new K is made) — version-2 keys are at stake |
 | `kms_last_recovery_seconds` trending up | single-node recovery time is degrading — the committee's whole margin is spent in units of it (I8) |
 | `kms_shardless_seconds` climbing | recovery is not converging — the incident-review lesson is that this number, not "is the node up", is what runs away |
 | `kms_epoch_lag > 0` sustained | stranded on a stale polynomial, silently not contributing to derives |
@@ -282,10 +283,13 @@ caller identity is kept out of `/metrics` labels, where it would be world-readab
   rejoins are the one accepted-risk gap (#6).
 - **Refresh only when everyone is healthy** — it is proactive and can wait.
 - **K needs `t` live holders too.** A node that lost K recovers it from them; below `t`, K — and
-  every version-2 key — is gone. Every holder's `k_check` in `/peers` must be the same.
+  every version-2 key — is gone. Every holder's `k_check` in `/peers` must be the same. A node
+  that has held K records it in `k.baseline` and never makes or joins a new one (docs/CLUSTER.md
+  §7); restart K holders one at a time, like share holders.
 - **On a re-genesis** (new master — deliberate, destructive): omit/clear all sealed-share blobs
   **and delete `master.baseline`** on every node. A re-genesis legitimately mints a new master;
   leaving the old baseline in place makes every node report `kms_master_matches_baseline 0`.
+  For a new K, likewise delete `k.baseline` on every node: until then no new K is made.
 
 ## Status / known limitations
 

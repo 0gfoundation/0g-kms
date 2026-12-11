@@ -511,6 +511,8 @@ impl KmsCluster for KmsClusterService {
         if self.state.k.read().await.is_some() {
             return Err(Status::failed_precondition("this node already holds K"));
         }
+        crate::kmaster::refuse_genesis(&self.state)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
         if !crate::kmaster::capable(&self.state) {
             return Err(Status::failed_precondition("this node cannot hold K"));
         }

@@ -230,7 +230,15 @@ Round 2: every node broadcasts the commitments (SHA-256) to the sub-keys it hold
 answers for a fixed check message; every holder of a sub-key must report the same commitment,
 and the answers combine into the **K check value**, which identifies K the way `group_pubkey`
 identifies the BLS master. Logs `K genesis complete … k_check=…` on every node. A K-round
-message must come from the node at its `from_index`. A node that holds K never joins a genesis.
+message must come from the node at its `from_index`. A node that holds K never joins a genesis,
+and neither does one that has held K: the first K a node holds is recorded in `k.baseline`, beside
+`master.baseline` (README, "Against history"), and while that file is there the node neither starts
+nor joins a K genesis, because a new K would change every version-2 key and whatever was
+encrypted under them (volumes moved to version 2) could not be opened again. So when every node is
+up and none holds K — K lost below `t` holders, or a whole committee restarted without its sealed
+records — participant 1 logs `K LOST — no live node holds K` every watchdog round and
+`kms_k_matches_baseline` reads 0, instead of minting a new K. Making a new K on purpose
+(destructive) means deleting `k.baseline` on every node first.
 A node asked to join waits up to 30 s for gossip to show it every participant (logging `K
 genesis: waiting for gossip…`): participant 1 started on its own view, and a node that came up
 moments later may not have heard from all the others yet.
@@ -241,7 +249,8 @@ in that peer's own push and right after a restart most have not pushed yet. Each
 the caller's sub-keys it holds too, with the commitments to all of them; a member without K
 says so and is skipped. Every answer must be for the K being recovered (another K stops the
 recovery), the commitments must be the same from everyone, each sub-key must match its
-commitment, and together they must be all of the caller's. Needs `t` live holders, like
+commitment, and together they must be all of the caller's. A node that recorded another K in
+`k.baseline` does not adopt it. Needs `t` live holders, like
 recovering a BLS share. Logs `K recovery complete`.
 
 **Persistence.** K rides in the sealed share (record version 2), only in the symmetric envelope;
@@ -250,7 +259,8 @@ share is stale still keeps a K it reloaded: K has no epochs.
 
 **Checking it.** `/peers`: `self.k_capable`, `self.k_check`, and each peer's `k_check` (null =
 cannot hold K, "" = none yet). Every holder must show the same value; a node that sees another
-logs `K has forked`. Version-2 derives log `version=2 … k_servers=…`.
+logs `K has forked`. `kms_k_matches_baseline` on `/metrics`: 1 = this node holds the K it
+recorded, 0 = another K or K lost, -1 = nothing recorded yet. Version-2 derives log `version=2 … k_servers=…`.
 
 **Not handled automatically:** a genesis that completes on fewer than `t` nodes (it needs every
 node through round 2, but a node can still drop out at the last moment) leaves a K that cannot

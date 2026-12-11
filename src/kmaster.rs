@@ -190,10 +190,38 @@ pub async fn own_info(state: &AppState) -> Option<KInfo> {
     Some(KInfo { check })
 }
 
-/// Adopt `k` and seal it together with the BLS share.
+/// Adopt `k` and seal it together with the BLS share. The first K this node holds is recorded
+/// as its baseline (`k.baseline`, beside `master.baseline`).
 async fn store(state: &AppState, k: KState) {
+    crate::metrics::check_k_baseline(crate::init::sealed_share_path(state).as_deref(), &k.check);
     *state.k.write().await = Some(Arc::new(k));
     crate::init::persist_current(state).await;
+}
+
+/// The K check value this node recorded when it first held K (hex), if any.
+fn baseline(state: &AppState) -> Option<String> {
+    crate::metrics::recorded_k_baseline(crate::init::sealed_share_path(state).as_deref())
+}
+
+/// Refuses a K genesis on a node that has held K before. A new K changes every version-2 key,
+/// and whatever was encrypted under the old ones (encrypted volumes moved to version 2) could
+/// not be opened again. K is lost for good only when fewer than t nodes hold it; until then
+/// it comes back by recovery. Making a new K on purpose means removing `k.baseline` on every
+/// node first.
+pub fn refuse_genesis(state: &AppState) -> Result<()> {
+    match baseline(state) {
+        Some(b) => Err(anyhow!(
+            "this node held K before (k.baseline {}): a new K genesis would change every \
+             version-2 key, so none is run or joined. Bring back nodes that hold K, or, to make a \
+             new K on purpose, remove k.baseline on every node",
+            if b.is_empty() {
+                "unreadable"
+            } else {
+                &b[..b.len().min(16)]
+            }
+        )),
+        None => Ok(()),
+    }
 }
 
 // ─── Wire payloads (serde_bare, sealed) ───────────────────────────────────────
@@ -381,6 +409,7 @@ pub async fn run_genesis(state: &AppState, session_id: &str) -> Result<()> {
     if state.k.read().await.is_some() {
         return Err(anyhow!("this node already holds K"));
     }
+    refuse_genesis(state)?;
     if !capable(state) {
         return Err(anyhow!("this node cannot hold K"));
     }
@@ -686,6 +715,16 @@ async fn recover(state: &AppState, view: &View, check: &[u8]) -> Result<()> {
         check: fixed,
     };
     k.validate().map_err(|e| anyhow!("K recovery: {e}"))?;
+    if let Some(b) = baseline(state).filter(|b| !b.is_empty()) {
+        if b != hex::encode(check) {
+            return Err(anyhow!(
+                "live nodes hold K {}, but this node held K {} before (k.baseline): not adopting \
+                 another K",
+                hex::encode(check),
+                b
+            ));
+        }
+    }
     store(state, k).await;
     info!(own_id, k_check = %hex::encode(check), "K recovery complete — sub-keys stored");
     Ok(())
@@ -751,6 +790,14 @@ async fn tick(state: &AppState) -> Result<()> {
         None => match holders.iter().next() {
             Some((check, _)) => recover(state, &view, check).await,
             None if view.own_id == 1 && view.ready_for_genesis() => {
+                if let Err(e) = refuse_genesis(state) {
+                    // Every node is up and none holds K: K is lost, not yet made.
+                    tracing::error!(error = %e, "K LOST — no live node holds K");
+                    crate::metrics::m()
+                        .k_matches_baseline
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(());
+                }
                 start_genesis(state, &view).await
             }
             None => Ok(()),

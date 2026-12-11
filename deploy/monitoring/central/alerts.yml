@@ -95,6 +95,19 @@ groups:
             re-genesis was deliberate, clear the baseline on every node; otherwise treat as a
             fork.
 
+      - alert: KmsKChangedOrLost
+        expr: kms_k_matches_baseline == 0
+        for: 2m
+        labels: {severity: P0}
+        annotations:
+          summary: "{{ $labels.node }} K differs from its recorded baseline, or K is lost"
+          description: >-
+            Either this node holds another K than the one it recorded when it first held K (the
+            cluster forked, or a K genesis was run without deleting k.baseline), or no live node
+            holds K and participant 1 refused to make a new one. Version-2 keys depend on K:
+            bring back nodes that hold it. A new K changes every version-2 key; make one only on
+            purpose, by deleting k.baseline on every node.
+
       # ── I8: single-node recovery time ─────────────────────────────────────
       # The incident lesson: the committee's whole fault tolerance is spent in units of this
       # number, and when it goes unbounded the margin disappears within hours.
