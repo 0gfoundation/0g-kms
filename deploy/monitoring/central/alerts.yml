@@ -88,12 +88,14 @@ groups:
         for: 2m
         labels: {severity: P0}
         annotations:
-          summary: "{{ $labels.node }} master differs from its recorded baseline"
+          summary: "{{ $labels.node }} master differs from its recorded baseline, or the master is lost"
           description: >-
-            This node's master is not the one it recorded when it first formed. Either the
-            cluster forked, or a re-genesis was run without deleting master.baseline. If the
-            re-genesis was deliberate, clear the baseline on every node; otherwise treat as a
-            fork.
+            Either this node's master is not the one it recorded when it first formed (the
+            cluster forked, or a re-genesis was run without deleting master.baseline), or no
+            live node holds a share and this node refused to make a new master (logs "MASTER
+            LOST"). Every key depends on the master: bring back nodes that hold shares. A new
+            master changes every key; make one only on purpose, by deleting master.baseline
+            (and k.baseline) on every node.
 
       - alert: KmsKChangedOrLost
         expr: kms_k_matches_baseline == 0

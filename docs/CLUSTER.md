@@ -46,6 +46,10 @@ Genesis is a **distributed DKG with no dealer** — no node ever holds the maste
 Until genesis completes, `/app-key` returns *not ready*. No manual trigger; nodes converge on
 their own (seconds after gossip converges).
 
+Genesis runs only on nodes that have never formed: the first master a node holds is recorded in
+`master.baseline`, beside the sealed share, and while that file is there the node runs no
+genesis (§3).
+
 ## 2. Join (a node joining an already-established cluster)
 
 Adding a node to a live cluster = the recovery path (there is no separate "pull a shard"):
@@ -69,6 +73,14 @@ never yields a share). A restarted / redeployed node has no share and recovers a
 If fewer than `t` nodes still hold shares, recovery is impossible (inherent to threshold
 sharing) — the node fails loudly rather than corrupting the cluster. Recover promptly after
 each loss; don't let live shares fall to `t-1`.
+
+That includes the case where **no** node holds a share — every member up, none with a share,
+for instance after the whole committee restarted at once with no sealed record that opens. A
+node that has formed before (it has `master.baseline`) does not take that for a fresh cluster:
+it logs `MASTER LOST — no live node holds a share` every 30 s, `kms_master_matches_baseline`
+reads 0, and it runs no genesis — a new master would change every key, version 1 and 2 alike.
+A genesis needs every member, so one such node stops it. Making a new master on purpose
+(destructive) means deleting `master.baseline` on every node, and `k.baseline` with it (§7).
 
 ## 4. Request an app key
 

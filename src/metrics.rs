@@ -253,12 +253,22 @@ fn sibling(sealed_share_path: Option<&str>, name: &str) -> Option<String> {
 /// one, this node never runs or joins a K genesis: a new K would change every version-2 key,
 /// and the data under them would be lost.
 pub fn recorded_k_baseline(sealed_share_path: Option<&str>) -> Option<String> {
-    let path = k_baseline_path(sealed_share_path)?;
+    recorded(k_baseline_path(sealed_share_path), "K")
+}
+
+/// The master this node recorded when it first formed, if any (hex). While there is one, this
+/// node never runs a genesis: a new master would change every key, version 1 and 2 alike.
+pub fn recorded_master_baseline(sealed_share_path: Option<&str>) -> Option<String> {
+    recorded(baseline_path(sealed_share_path), "master")
+}
+
+fn recorded(path: Option<String>, what: &str) -> Option<String> {
+    let path = path?;
     match crate::seal::read_blob_file(&path) {
         Ok(v) => v,
         Err(e) => {
             // Unreadable is not "absent": treat it as recorded, so a genesis is refused.
-            tracing::warn!(error = %e, path = %path, "could not read the K baseline");
+            tracing::warn!(error = %e, path = %path, "could not read the {what} baseline");
             Some(String::new())
         }
     }
@@ -412,6 +422,27 @@ mod baseline_tests {
             recorded_k_baseline(Some(&share)),
             Some(hex::encode([1u8; 32]))
         );
+    }
+
+    #[test]
+    fn the_masters_baseline_is_read_back_and_an_unreadable_one_counts_as_recorded() {
+        let share = tmp("master-read");
+        assert_eq!(recorded_master_baseline(Some(&share)), None, "never formed");
+        assert_eq!(recorded_master_baseline(None), None, "no durable path");
+        check_master_baseline(Some(&share), b"master-one");
+        assert_eq!(
+            recorded_master_baseline(Some(&share)),
+            Some(hex::encode(b"master-one"))
+        );
+
+        // A baseline that cannot be read must still stop a genesis: "unreadable" is not
+        // "never formed".
+        let odd = tmp("master-unreadable");
+        std::fs::create_dir(baseline_path(Some(&odd)).unwrap()).unwrap();
+        assert_eq!(recorded_master_baseline(Some(&odd)), Some(String::new()));
+        let odd_k = tmp("k-unreadable");
+        std::fs::create_dir(k_baseline_path(Some(&odd_k)).unwrap()).unwrap();
+        assert_eq!(recorded_k_baseline(Some(&odd_k)), Some(String::new()));
     }
 }
 

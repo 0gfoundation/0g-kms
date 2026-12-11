@@ -193,7 +193,7 @@ Other signals worth a rule:
 | Metric | Why |
 |---|---|
 | `count(count by (hash) (kms_group_pubkey_info)) > 1` | more than one master across the fleet — the cluster forked |
-| `kms_master_matches_baseline == 0` | this node's master changed since it first formed (fork, or an uncleaned re-genesis) |
+| `kms_master_matches_baseline == 0` | this node's master changed since it first formed (fork, or an uncleaned re-genesis), or the master is lost (no live node holds a share; no new master is made) |
 | `kms_k_matches_baseline == 0` | this node's K is not the one it first held, or K is lost (no live node holds it; no new K is made) — version-2 keys are at stake |
 | `kms_last_recovery_seconds` trending up | single-node recovery time is degrading — the committee's whole margin is spent in units of it (I8) |
 | `kms_shardless_seconds` climbing | recovery is not converging — the incident-review lesson is that this number, not "is the node up", is what runs away |
@@ -225,6 +225,12 @@ says a fork exists, not who is right.)
 to the sealed share, and checks against it on every later formation. Written once and never
 overwritten automatically: a version that re-recorded the master whenever it changed would agree
 with itself forever and detect nothing. Changing it means a human deleting the file.
+
+While the file is there the node never runs a genesis. When every member is up and none holds a
+share — the master lost below `t` holders, or a whole committee restarted at once without its
+sealed records — each node logs `MASTER LOST — no live node holds a share` and
+`kms_master_matches_baseline` reads 0, instead of minting a new master that would silently change
+every key. A genesis needs every member, so one node keeping its baseline is enough to stop it.
 
 The baseline is plaintext (it is a public key) and independent of the sealed share on purpose.
 After a TEE identity change the sealed share can no longer be opened, so the node rejoins with no
@@ -287,8 +293,8 @@ caller identity is kept out of `/metrics` labels, where it would be world-readab
   that has held K records it in `k.baseline` and never makes or joins a new one (docs/CLUSTER.md
   §7); restart K holders one at a time, like share holders.
 - **On a re-genesis** (new master — deliberate, destructive): omit/clear all sealed-share blobs
-  **and delete `master.baseline`** on every node. A re-genesis legitimately mints a new master;
-  leaving the old baseline in place makes every node report `kms_master_matches_baseline 0`.
+  **and delete `master.baseline`** on every node. Until it is gone from every node no new master
+  is made: the nodes report `MASTER LOST` and `kms_master_matches_baseline 0` instead.
   For a new K, likewise delete `k.baseline` on every node: until then no new K is made.
 
 ## Status / known limitations

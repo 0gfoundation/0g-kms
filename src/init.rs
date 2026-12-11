@@ -558,6 +558,27 @@ async fn try_reload_sealed(state: &AppState) -> bool {
     true
 }
 
+/// Refuses a genesis on a node that has formed before. A new master changes every key, version
+/// 1 and 2 alike, and whatever was encrypted under the old ones could not be opened again. The
+/// master is lost for good only when fewer than t nodes hold shares; until then it comes back by
+/// recovery. Making a new master on purpose means removing `master.baseline` on every node
+/// first, along with the sealed shares (README, "On a re-genesis").
+fn refuse_genesis(state: &AppState) -> Result<()> {
+    match crate::metrics::recorded_master_baseline(sealed_share_path(state).as_deref()) {
+        Some(b) => Err(anyhow!(
+            "this node formed before (master.baseline {}): a genesis would make a new master and \
+             change every key, so none is run. Bring back nodes that hold shares, or, to make a \
+             new master on purpose, remove master.baseline on every node",
+            if b.is_empty() {
+                "unreadable"
+            } else {
+                &b[..b.len().min(16)]
+            }
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Run distributed genesis DKG: all N nodes jointly generate the master (no dealer). On
 /// success this node holds a share of the shared key and the cluster's group public key.
 async fn run_genesis(
@@ -567,6 +588,7 @@ async fn run_genesis(
     threshold: usize,
     total: usize,
 ) -> Result<()> {
+    refuse_genesis(state)?;
     let params = Parameters::<DkgGroup>::new(
         NonZeroUsize::new(threshold).ok_or_else(|| anyhow!("threshold must be > 0"))?,
         NonZeroUsize::new(total).ok_or_else(|| anyhow!("total_nodes must be > 0"))?,
@@ -926,6 +948,22 @@ pub async fn form_cluster(state: AppState) {
                 if !m.all_discovered {
                     info!("fresh cluster — waiting for all members before genesis DKG");
                     tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+                // The disaster gate's second half: a node that has formed before never makes a
+                // new master, even when no peer holds a share. A genesis needs every member, so
+                // one node refusing is enough to stop it.
+                if let Err(e) = refuse_genesis(&state) {
+                    if m.live_dealers().is_empty() {
+                        // Every member is up and none holds a share: the master is lost.
+                        tracing::error!(error = %e, "MASTER LOST — no live node holds a share");
+                        crate::metrics::m()
+                            .master_matches_baseline
+                            .store(0, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        tracing::warn!(error = %e, "no seed answered, though live peers hold shares");
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
                     continue;
                 }
                 info!(own_id = m.own_id, total = m.total, threshold = m.threshold, "fresh cluster — running genesis DKG");
