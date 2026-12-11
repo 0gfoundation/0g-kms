@@ -285,6 +285,11 @@ caller identity is kept out of `/metrics` labels, where it would be world-readab
 
 - **Keep `≥ threshold + 1` live share-holders** — at exactly `threshold` the cluster still
   derives but can no longer heal a loss, and a holder restart without a sealed share is fatal.
+- **Never roll back the KMS image alone.** A node that has run this build seals its share in a
+  format older builds cannot read, and peers that have seen it sign its calls in full refuse its
+  old-style calls until they restart — so a rolled-back node can neither reload nor rejoin, and
+  rolling back a second one can leave fewer than `t` holders. A rollback goes with the OS image
+  (a new identity: `update-node-onchain`, then rejoin by reshare), one node at a time.
 - **Restart shardless nodes one at a time** (wait for `reshare recovery complete`) — concurrent
   rejoins are the one accepted-risk gap (#6).
 - **Refresh only when everyone is healthy** — it is proactive and can wait.

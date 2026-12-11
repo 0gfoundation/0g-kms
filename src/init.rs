@@ -387,7 +387,10 @@ async fn store_share(state: &AppState, shard: ShardState, group_pubkey: Vec<u8>)
         group_pubkey.clone(),
         shard.shard_bytes.clone(),
     );
-    persist_sealed(state, &rec).await;
+    // The share is swapped in before it is sealed, both under PERSIST: a K store sealing the
+    // current state at the same moment then seals either the old share before this or the new
+    // one after it, never the old one last.
+    let _persist = PERSIST.lock().await;
     // Anchor the master against the baseline recorded on first formation, and freeze how long
     // this node took to come back. Both go through here because this is the single point every
     // share adoption except the sealed fast path passes through.
@@ -395,7 +398,13 @@ async fn store_share(state: &AppState, shard: ShardState, group_pubkey: Vec<u8>)
     crate::metrics::note_share_acquired();
     *state.group_pubkey.write().await = Some(group_pubkey);
     *state.shard.write().await = Some(shard);
+    persist_sealed(state, &rec).await;
 }
+
+/// Held while what is sealed is read from the state and written out, so that two writers of
+/// the sealed record (a share change, a K change) cannot leave the older state in it.
+static PERSIST: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// Seal `rec` for this node and publish it on every restart channel: the log line and
 /// GET /sealed-share (pipeline capture → env re-inject), plus — when KMS_SEALED_SHARE_PATH
@@ -425,6 +434,7 @@ async fn persist_sealed(state: &AppState, rec: &crate::seal::SealedShareV1) {
 
 /// Re-seal the current share with the current K: after K changes while the share does not.
 pub(crate) async fn persist_current(state: &AppState) {
+    let _persist = PERSIST.lock().await;
     let shard = state.shard.read().await.clone();
     let group_pubkey = state.group_pubkey.read().await.clone();
     match (shard, group_pubkey) {
@@ -537,6 +547,7 @@ async fn try_reload_sealed(state: &AppState) -> bool {
         shard_index = rec.shard_index,
         "reloaded sealed share from KMS_SEALED_SHARE (no rejoin needed)"
     );
+    let _persist = PERSIST.lock().await;
     if state.signing_key.seal_key.is_some() && crate::seal::is_ecies_envelope(&b64) {
         // Sealed before this node had a sealing key (an older KMS build, or tapp-server <
         // 0.12.0): re-seal it in the symmetric envelope now rather than at the next share

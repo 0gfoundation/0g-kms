@@ -4,7 +4,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use tonic::{Request, Response, Status};
 
 use crate::{
-    auth::{authenticate, signed_call, verify_cluster_response},
+    auth::{authenticate, signed_call, verify_cluster_response, AuthContext},
     crypto::{
         dprf_message, dprf_partial, dprf_partial_signing_msg, dprf_sigma, dprf_verify,
         partial_from_bytes, partial_to_bytes, shard_signing_msg, share_from_bytes,
@@ -117,53 +117,18 @@ impl KmsCluster for KmsClusterService {
         }))
     }
 
-    /// Return own shard encrypted for the caller.
+    /// Not served. It handed this node's own share, whole, to any authenticated member, so one
+    /// node's key and t-1 calls rebuilt the master. Nothing has ever called it: a node that lost
+    /// its share gets a new one by reshare. Kept in the proto only so that old builds' clients
+    /// still compile against it.
     async fn get_shard_contribution(
         &self,
-        request: Request<ShardRequest>,
+        _request: Request<ShardRequest>,
     ) -> Result<Response<EncryptedShard>, Status> {
-        let ctx = authenticate(
-            request.metadata(),
-            request.extensions(),
-            "GetShardContribution",
-            &self.state.config,
-        )
-        .await?;
-        let req = request.into_inner();
-        let caller_addr: [u8; 20] = ctx.caller_eth_addr.into();
-        let caller_kem = self.caller_kem(&caller_addr, req.caller_kem.as_ref()).await;
-
-        let shard = self
-            .state
-            .shard
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| Status::unavailable("node not initialized"))?;
-
-        let ciphertext = seal_for(
-            &ctx.caller_pubkey,
-            caller_kem.as_deref(),
-            self.state.config.pq.require_cluster,
-            CONTEXT_KMS_SHARD,
-            &shard.shard_bytes,
-        )
-        .map_err(|e| {
-            tracing::error!(error = %e, "shard encryption failed");
-            Status::failed_precondition("encryption failed")
-        })?;
-
-        let msg = shard_signing_msg("GetShardContribution", &caller_addr, shard.shard_index, &ciphertext);
-        let signature = sign_bytes(&self.state.signing_key.private_key, &msg).map_err(|e| {
-            tracing::error!(error = %e, "shard response signing failed");
-            Status::internal("response signing failed")
-        })?;
-
-        Ok(Response::new(EncryptedShard {
-            ciphertext,
-            shard_index: shard.shard_index,
-            signature,
-        }))
+        Err(Status::unimplemented(
+            "GetShardContribution is not served: a share is never handed out whole; a node that \
+             lost its share recovers by reshare",
+        ))
     }
 
     /// Assign and return the shard that belongs to the caller.
@@ -307,6 +272,7 @@ impl KmsCluster for KmsClusterService {
         // A K session has no gennaro checks behind it: the sender must be the node it says.
         let k_session = crate::kmaster::is_k_session(&msg.session_id);
         if k_session {
+            require_full_for_k(&ctx, "DkgRound")?;
             let caller: [u8; 20] = ctx.caller_eth_addr.into();
             let id = crate::kmaster::participant_id(&self.state.config, &caller)
                 .await
@@ -475,6 +441,7 @@ impl KmsCluster for KmsClusterService {
             &self.state.config,
         )
         .await?;
+        require_full_for_k(&ctx, "GetKShares")?;
         let req = request.into_inner();
         let caller: [u8; 20] = ctx.caller_eth_addr.into();
         let kem = request_kem_of(&caller, req.caller_kem.as_ref())?;
@@ -496,13 +463,14 @@ impl KmsCluster for KmsClusterService {
         &self,
         request: Request<KGenesisRequest>,
     ) -> Result<Response<KGenesisAck>, Status> {
-        let _ctx = authenticate(
+        let ctx = authenticate(
             request.metadata(),
             request.extensions(),
             "StartKGenesis",
             &self.state.config,
         )
         .await?;
+        require_full_for_k(&ctx, "StartKGenesis")?;
         let req = request.into_inner();
         if !crate::kmaster::valid_genesis_session(&self.state.config.tapp.app_id, &req.session_id) {
             return Err(Status::invalid_argument("not a K genesis session of this cluster"));
@@ -707,6 +675,19 @@ pub async fn get_dprf_partial(
 /// Deliver one DKG/reshare round message to a peer (fire-and-forget beyond the ack).
 /// `broadcast` is public; `p2p` (round 1 only) must already be ECIES-encrypted for the
 /// recipient by the caller (the driver knows each peer's pubkey).
+/// Anything to do with K is for nodes that sign their calls in full: every build that can hold
+/// K does, so this refuses no one legitimate, and an old-style signature (method and timestamp
+/// only, reusable with another body for the tolerance) never reaches K.
+fn require_full_for_k(ctx: &AuthContext, method: &str) -> Result<(), Status> {
+    if ctx.full {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(format!(
+            "{method} for K is only for a node that signs its calls in full"
+        )))
+    }
+}
+
 pub async fn send_dkg_round(
     peer_url: &str,
     session_id: &str,

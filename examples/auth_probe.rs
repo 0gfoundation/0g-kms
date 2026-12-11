@@ -15,6 +15,10 @@
 //!                                request saved by dprf_client (DPRF_CLIENT_SAVE) as its app
 //!                                request, or none
 //!   k-partial <app_id> <material_hex> [<request.json>]   the same as a GetKPartial
+//!   k-partial-old <app_id> <material_hex>
+//!                                a GetKPartial signed the old way (method and timestamp only),
+//!                                with no app request
+//!   shard-contribution           a GetShardContribution: this node's share, whole
 
 use anyhow::{anyhow, Result};
 use k256::ecdsa::{signature::hazmat::PrehashSigner, RecoveryId, Signature, SigningKey};
@@ -28,7 +32,7 @@ mod proto {
 }
 use proto::{
     kms_cluster_client::KmsClusterClient, AppRequest, DprfPartialRequest, GossipRequest,
-    KPartialRequest, NodeInfo,
+    KPartialRequest, NodeInfo, ShardRequest,
 };
 
 #[tokio::main]
@@ -93,6 +97,24 @@ async fn main() -> Result<()> {
                         .await,
                 );
             }
+        }
+        "k-partial-old" => {
+            let msg = KPartialRequest {
+                app_id: rest[0].clone(),
+                material: hex::decode(rest[1].trim_start_matches("0x"))?,
+                caller_kem: None,
+                app_request: None,
+            };
+            let mut req = signed(&sk, "GetKPartial", msg, true)?;
+            req.metadata_mut().remove("signature-v2");
+            report(c.get_k_partial(req).await);
+        }
+        "shard-contribution" => {
+            let msg = ShardRequest::default();
+            report(
+                c.get_shard_contribution(signed(&sk, "GetShardContribution", msg, false)?)
+                    .await,
+            );
         }
         s => return Err(anyhow!("unknown scenario {s}")),
     }

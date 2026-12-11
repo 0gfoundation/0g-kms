@@ -225,7 +225,10 @@ answers with HMAC(k_T, msg) for the sub-keys it holds (`GetKPartial`, sealed hyb
 per-request ML-KEM key), the coordinator XORs one answer per sub-key. Every sub-key has
 `n − t + 1` holders, and answers from two holders of the same sub-key must agree — a disagreement
 fails the derive rather than hand out a key one of two nodes made up. With only `t` nodes up some
-sub-keys have a single answer; the derive goes ahead and logs that it was not cross-checked.
+sub-keys have a single answer, which nothing can check, so the derive is refused (409) until
+`t + 1` nodes holding K are up: a wrong key handed out once — an encrypted volume made under it
+— is data lost later, while a refused one costs only the wait. Version-1 keys, checked against
+`group_pubkey`, still need only `t`.
 
 **Why both masters.** F_K is keyed by the sub-keys themselves, so K cannot be refreshed: new
 sub-keys are a new F_K, and every key derived so far would change. A sub-key taken from a node

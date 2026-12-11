@@ -809,8 +809,10 @@ async fn tick(state: &AppState) -> Result<()> {
 
 /// F_K(app_id, material), collected from the committee: this node's answers and every peer's,
 /// compared wherever two holders answered for the same sub-key. Returns as soon as every
-/// sub-key has two agreeing answers; with fewer nodes up, takes what there is once every peer
-/// has answered or failed. Returns the value and who contributed.
+/// sub-key has two agreeing answers. With fewer nodes up than that takes (`t + 1`), refuses
+/// once every peer has answered or failed: a sub-key only one node answered for cannot be
+/// checked, and a wrong key handed out once (an encrypted volume made under it) is data lost
+/// later. Returns the value and who contributed.
 pub async fn collect(
     state: &AppState,
     app_id: &str,
@@ -871,8 +873,14 @@ pub async fn collect(
     if !c.confirmed() {
         tracing::warn!(
             servers = ?c.contributors(),
-            "v2 derive: some sub-keys were answered by one node only, so not cross-checked"
+            "v2 derive refused: some sub-keys were answered by one node only, so not cross-checked"
         );
+        return Err(KmsError::NotReady(format!(
+            "too few nodes holding K are up to cross-check a version-2 key (answered: {:?}; \
+             {} are needed): it is not given out until more are back",
+            c.contributors(),
+            k.t + 1
+        )));
     }
     Ok((key, c.contributors()))
 }
@@ -1001,6 +1009,12 @@ async fn verify_response(
             "{method} answer signed by a node that is not participant {from_id}"
         ));
     }
+    // Attested admission, outbound, as for every other cluster answer
+    // (auth::verify_cluster_response): a nodeList entry the inbound gate refuses must not be
+    // able to serve K answers either.
+    crate::verifier::require_verified(&config.tapp.app_id, &signer, std::time::Duration::ZERO)
+        .await
+        .map_err(|reason| anyhow!("{method} answer signer failed attestation gate: {reason}"))?;
     Ok(())
 }
 

@@ -115,12 +115,18 @@ pub async fn check_forwarded(
     k: bool,
 ) -> Result<(), Status> {
     let cfg = &state.config;
+    // A K answer only ever goes to a coordinator that signs in full and forwards the app's
+    // request: every build that can hold K does both, so nothing that legitimately asks is
+    // refused, while one node's key can no longer collect K answers for any key it likes.
+    if k && !coordinator.full {
+        return Err(Status::permission_denied(
+            "a K answer is only for a node that signs its calls in full",
+        ));
+    }
     let Some(r) = request else {
         // A coordinator that predates forwarding sends none, and is answered as before until
-        // [auth] require_full_cluster — for K answers too, so that a cluster upgrading from the
-        // build before keeps its version-2 keys. One that signs its calls in full always sends
-        // one.
-        if coordinator.full || cfg.auth.require_full_cluster {
+        // [auth] require_full_cluster. One that signs its calls in full always sends one.
+        if k || coordinator.full || cfg.auth.require_full_cluster {
             return Err(Status::permission_denied(
                 "the partial request carries no app request: this node answers only for keys an \
                  app asked for",

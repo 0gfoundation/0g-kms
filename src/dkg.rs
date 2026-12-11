@@ -100,6 +100,10 @@ pub(crate) async fn await_round(
 }
 
 /// Send this node's round message to every peer (round-1 also carries per-peer encrypted p2p).
+/// How many times a round message is sent to a peer before giving up on it: 1+2+4+8 s of
+/// waiting in between, well within a round's timeout.
+const ROUND_SEND_ATTEMPTS: u32 = 5;
+
 pub(crate) async fn broadcast_round(
     state: &AppState,
     session_id: &str,
@@ -115,19 +119,30 @@ pub(crate) async fn broadcast_round(
         let sid = session_id.to_string();
         let url = peer.grpc_url.clone();
         async move {
-            if let Err(e) = send_dkg_round(
-                &url,
-                &sid,
-                round,
-                own_id,
-                bcast,
-                p2p,
-                &state.signing_key,
-                &state.config,
-            )
-            .await
-            {
-                tracing::warn!(peer = %url, round, error = %e, "dkg round send failed");
+            // A send that fails is tried again, well within the round timeout: one dropped
+            // message is enough for some participants to finish a session that others time out
+            // of, and a genesis that only some finish leaves the rest unable to recover.
+            for attempt in 0..ROUND_SEND_ATTEMPTS {
+                match send_dkg_round(
+                    &url,
+                    &sid,
+                    round,
+                    own_id,
+                    bcast.clone(),
+                    p2p.clone(),
+                    &state.signing_key,
+                    &state.config,
+                )
+                .await
+                {
+                    Ok(()) => break,
+                    Err(e) => {
+                        tracing::warn!(peer = %url, round, attempt, error = %e, "dkg round send failed");
+                        if attempt + 1 < ROUND_SEND_ATTEMPTS {
+                            tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await;
+                        }
+                    }
+                }
             }
         }
     });

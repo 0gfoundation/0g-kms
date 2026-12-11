@@ -359,7 +359,9 @@ pub fn replay_key(domain: &str, signer: &Address, message: &[u8]) -> [u8; 32] {
 }
 
 /// Record `user` against `key` unless someone is already; returns who was. Remembered while a
-/// request signed at `timestamp` could still be accepted, i.e. until `timestamp + tolerance`.
+/// request signed at `timestamp` could still be accepted — until `timestamp + tolerance` — and
+/// as long again: the timestamp is checked before the chain and verifier lookups, and the
+/// record made after them, so a replay that passed the check must still find the entry.
 fn record(key: [u8; 32], user: Address, timestamp: i64, tolerance: i64) -> Option<Address> {
     let now = chrono::Utc::now().timestamp();
     let mut s = seen().lock().unwrap_or_else(|e| e.into_inner());
@@ -370,8 +372,10 @@ fn record(key: [u8; 32], user: Address, timestamp: i64, tolerance: i64) -> Optio
     if let Some((first, _)) = s.entries.get(&key) {
         return Some(*first);
     }
-    s.entries
-        .insert(key, (user, timestamp.saturating_add(tolerance)));
+    s.entries.insert(
+        key,
+        (user, timestamp.saturating_add(tolerance.saturating_mul(2))),
+    );
     None
 }
 
