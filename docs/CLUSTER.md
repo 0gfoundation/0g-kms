@@ -169,11 +169,13 @@ node under `[auth] require_full_cluster`, which also stops sending it: turn it o
 `/peers` shows `full_signatures: true` for every peer. The responder recovers the caller's
 address, checks the timestamp window, and verifies the caller is in the on-chain nodeList. Payloads (partials, shares, DKG round-1 p2p) are encrypted to the
 recipient — hybrid (secp256k1 + ML-KEM-768) when its ML-KEM key is known, ECIES otherwise. A
-node vouches for an ML-KEM key with a signature by its node key over
+node vouches for its standing ML-KEM key with a signature by its node key over
 `"kms-kem:v1:" ‖ eth_addr ‖ u64be(signed_at) ‖ SHA-256(key)`; a key whose signature does not
-recover to its node is ignored. A node asking for something — a partial, its share — makes a
-fresh ML-KEM key for that request and sends it along (`DprfPartialRequest.caller_kem`,
-`ShardRequest.caller_kem`); the answer is sealed to it and the key is dropped once that is
+recover to its node is ignored. A node asking for something — a partial, its share, K —
+makes a fresh ML-KEM key for that request and sends it along (`DprfPartialRequest.caller_kem`,
+`ShardRequest.caller_kem`, the K requests' `caller_kem`), vouched for under its own tag,
+`"kms-kem-request:v1:" ‖ eth_addr ‖ u64be(signed_at) ‖ SHA-256(key)`, so that the standing key
+cannot be passed off as a request's; the answer is sealed to it and the key is dropped once that is
 open, so a node key taken later cannot open answers recorded earlier. A DKG round-1 share is
 pushed to a node that did not ask, so every DKG, reshare and refresh session starts with a
 round 0: each participant announces a fresh ML-KEM key for that session alone, signed over
