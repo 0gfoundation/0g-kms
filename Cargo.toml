@@ -21,16 +21,23 @@ prost = "0.12"
 futures = "0.3"
 
 # Crypto
-k256 = { version = "0.13", features = ["ecdsa", "std"] }
+k256 = { version = "0.13", features = ["ecdsa", "ecdh", "std"] }
 elliptic-curve = { version = "0.13", features = ["ff"] }
 generic-array = "0.14"
 typenum = "1"
 sha2 = "0.10"
 hkdf = "0.12"
+hmac = "0.12"
 sha3 = "0.10"
 # ECIES encryption compatible with eciesjs
 # Config 1: secp256k1 + AES-256-GCM (OpenSSL, best performance) ← CURRENT
 ecies = { version = "0.2", features = ["std"] }
+# Hybrid post-quantum envelope (src/hybrid_kem.rs, shared with 0g-tapp): secp256k1 ECDH +
+# ML-KEM-768 (FIPS 203), combined with HKDF, sealed with AES-256-GCM. Also the sealed-share
+# envelope v2 (AES-256-GCM under a key from tapp-server's per-app root secret).
+ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
+aes-gcm = "0.10"
+zeroize = "1"
 # Config 2: secp256k1 + XChaCha20-Poly1305 (Pure Rust)
 # ecies = { version = "0.2", default-features = false, features = ["xchacha20"] }
 # Config 3: curve25519 (x25519) + AES-256-GCM (OpenSSL)

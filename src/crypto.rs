@@ -268,6 +268,17 @@ pub fn dprf_partial_signing_msg(
     ecies_response_msg("GetDprfPartial", caller_addr, &meta, ciphertext)
 }
 
+/// Message signed over a K response (GetKPartial / GetKShares): binds the responder's
+/// participant id, which the caller checks against the signer's nodeList position.
+pub fn k_response_signing_msg(
+    method: &str,
+    caller_addr: &[u8; 20],
+    from_id: u32,
+    ciphertext: &[u8],
+) -> Vec<u8> {
+    ecies_response_msg(method, caller_addr, &from_id.to_be_bytes(), ciphertext)
+}
+
 /// Message signed over a shard response (RequestShard / GetShardContribution). `method`
 /// distinguishes the two RPCs so a response to one cannot be replayed as the other.
 pub fn shard_signing_msg(
