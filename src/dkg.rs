@@ -83,10 +83,16 @@ pub(crate) async fn await_round(
         let notified = notify.notified();
         {
             let sessions = state.dkg_sessions.read().await;
-            if let Some(msgs) = sessions.get(session_id).and_then(|s| s.rounds.get(&round)) {
-                if expected.iter().all(|id| msgs.contains_key(id)) {
-                    return Ok(msgs.clone());
-                }
+            let msgs = sessions.get(session_id).and_then(|s| s.rounds.get(&round));
+            // Nothing expected is satisfied at once, with whatever is buffered (perhaps
+            // nothing). Round 0 waits only for peers that speak hybrid: when none does — the
+            // first node of a cluster to run this build, rejoining among older ones — no
+            // round-0 message ever arrives, and requiring one timed out every attempt.
+            if expected
+                .iter()
+                .all(|id| msgs.is_some_and(|m| m.contains_key(id)))
+            {
+                return Ok(msgs.cloned().unwrap_or_default());
             }
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -341,4 +347,80 @@ where
     state.dkg_sessions.write().await.remove(session_id);
     tracing::info!(session = %session_id, own_id, "DKG session complete");
     Ok((share, pk))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::tee::NodeKey;
+
+    fn state() -> AppState {
+        let config: Config = toml::from_str(
+            r#"
+            [server]
+            [tapp]
+            app_id = "0g-kms"
+            mock_tee = true
+            [chain]
+            rpc_url = "http://127.0.0.1:1"
+            contract_address = "0x0000000000000000000000000000000000000001"
+            [cluster]
+            threshold = 2
+            total_nodes = 3
+            self_url = "http://127.0.0.1:9092"
+            seeds = []
+            "#,
+        )
+        .expect("test config");
+        AppState::new(config, NodeKey::new([7; 32], [0; 20], None))
+    }
+
+    // The first node of a cluster to run this build rejoins among older ones: round 0 waits
+    // for nobody, and none of them sends a round-0 message. That must not wait out the timeout.
+    #[tokio::test]
+    async fn a_round_waiting_for_nobody_returns_at_once_with_nothing_buffered() {
+        let state = state();
+        let started = std::time::Instant::now();
+        let got = await_round(&state, "reshare:t:6:1", 0, &[], Duration::from_secs(30))
+            .await
+            .expect("an empty wait list is satisfied");
+        assert!(got.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    // What did arrive is still handed back: round 0 takes a key from a peer gossip had not
+    // yet shown to speak hybrid, if its announcement is already here.
+    #[tokio::test]
+    async fn a_round_waiting_for_nobody_returns_what_is_buffered() {
+        let state = state();
+        state
+            .dkg_sessions
+            .write()
+            .await
+            .entry("s".to_string())
+            .or_default()
+            .record(0, 3, b"announcement".to_vec(), Vec::new());
+        let got = await_round(&state, "s", 0, &[], Duration::from_secs(30))
+            .await
+            .expect("an empty wait list is satisfied");
+        assert_eq!(
+            got.get(&3).map(|m| m.0.as_slice()),
+            Some(&b"announcement"[..])
+        );
+    }
+
+    // Unchanged: a peer that is waited for and never sends still times the round out.
+    #[tokio::test]
+    async fn a_round_still_times_out_on_a_peer_it_waits_for() {
+        let state = state();
+        let err = await_round(&state, "s", 1, &[2], Duration::from_millis(100))
+            .await
+            .expect_err("peer 2 never sent round 1");
+        assert!(
+            err.to_string()
+                .contains("round 1 timed out waiting for peers"),
+            "{err}"
+        );
+    }
 }
