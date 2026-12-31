@@ -17,8 +17,10 @@
 //!   * a signer with a cached positive verdict keeps working when scan is unreachable
 //!     (existing traffic never depends on scan's availability),
 //!   * a signer we have never verified is refused until scan answers.
-//! Positive verdicts refresh hourly (so a revocation propagates), negatives and errors are
-//! damped for thirty seconds (so a burst of derives can't hammer scan). Signer keys rotate on
+//! Positive verdicts count for an hour (so a revocation propagates) and are refreshed in the
+//! background before it is over; negatives and errors are damped for thirty seconds (so a burst
+//! of derives can't hammer scan). Scan is asked in a task of its own, so its answer is noted even
+//! when the call that needed it has been given up. Signer keys rotate on
 //! every tapp-server restart, so the cache needs no identity-generation logic: a new identity
 //! is simply a new key.
 //!
@@ -42,6 +44,10 @@ use crate::config::{Config, VerifierConfig};
 /// refresh that fails against an unreachable scan re-stamps the stale positive and keeps
 /// serving (see `require_verified`), so this is purely how fast a *revocation* propagates.
 const POSITIVE_REFRESH: Duration = Duration::from_secs(3600);
+
+/// How long before that a positive is refreshed: in the background, while it still answers. A
+/// signer that calls at least this often (a peer does every 30 s) never waits for scan.
+const REFRESH_AHEAD: Duration = Duration::from_secs(600);
 
 /// Damping for negative verdicts and fetch errors. A caller retrying a rejected or unknown
 /// signer inside this window is answered from cache — scan's own per-target cooldown is the
@@ -176,6 +182,13 @@ struct CacheEntry {
 
 type Key = (String, Address);
 
+/// What the cache answers for a signer.
+struct Held {
+    decision: Result<(), String>,
+    /// A positive that will soon no longer count: scan is to be asked meanwhile.
+    due: bool,
+}
+
 pub struct Verifier {
     cfg: VerifierConfig,
     client: reqwest::Client,
@@ -278,17 +291,34 @@ impl Verifier {
     /// The caller must already have found `signer` in the app's on-chain list. `scan_lag_wait`
     /// is how long to keep asking if scan has not caught up with that list yet.
     pub async fn require_verified(
-        &self,
+        self: &Arc<Self>,
         app_id: &str,
         signer: &Address,
         scan_lag_wait: Duration,
     ) -> Result<(), String> {
         let key: Key = (app_id.to_string(), *signer);
-        let m = crate::metrics::m();
-
-        if let Some(d) = self.cached_decision(&key).await {
-            return d;
+        let held = self.cached_decision(&key).await;
+        if let Some(Held { decision, due: false }) = held {
+            return decision;
         }
+        // In a task of its own, which goes on when the caller does not: a peer gives up after 3 s
+        // and its call is dropped here, while scan may take REQUEST_TIMEOUT. What comes of it, a
+        // new verdict or the held one re-stamped, is noted all the same, and the next call need
+        // not start over.
+        let this = self.clone();
+        let asked = tokio::spawn(async move { this.ask_scan(key, scan_lag_wait).await });
+        match held {
+            Some(held) => held.decision,
+            None => asked
+                .await
+                .unwrap_or_else(|e| Err(format!("attestation check failed: {e}"))),
+        }
+    }
+
+    /// Ask scan about a signer whose verdict is missing, over or due, and note the outcome.
+    async fn ask_scan(&self, key: Key, scan_lag_wait: Duration) -> Result<(), String> {
+        let (app_id, signer) = (key.0.as_str(), &key.1);
+        let m = crate::metrics::m();
 
         // Per-key single-flight; re-check under the lock — the winner usually filled the cache.
         let key_lock = {
@@ -296,8 +326,8 @@ impl Verifier {
             locks.entry(key.clone()).or_default().clone()
         };
         let _g = key_lock.lock().await;
-        if let Some(d) = self.cached_decision(&key).await {
-            return d;
+        if let Some(Held { decision, due: false }) = self.cached_decision(&key).await {
+            return decision;
         }
 
         let mut outcome = self.fetch(app_id, signer).await;
@@ -409,8 +439,8 @@ impl Verifier {
         result
     }
 
-    /// Cache-only decision: `Some(Ok)` allow, `Some(Err)` deny, `None` = must ask scan.
-    async fn cached_decision(&self, key: &Key) -> Option<Result<(), String>> {
+    /// Cache-only decision: allow, deny, or `None` = must ask scan first.
+    async fn cached_decision(&self, key: &Key) -> Option<Held> {
         let m = crate::metrics::m();
         let cache = self.cache.read().await;
         let e = cache.get(key)?;
@@ -419,11 +449,12 @@ impl Verifier {
             && e.confirmed_at.elapsed() < MAX_VERDICT_STALENESS
         {
             crate::metrics::inc(&m.verifier_allowed);
-            return Some(Ok(()));
+            let due = e.at.elapsed() + REFRESH_AHEAD >= POSITIVE_REFRESH;
+            return Some(Held { decision: Ok(()), due });
         }
         if !e.verified && e.at.elapsed() < e.damp {
             crate::metrics::inc(&m.verifier_denied);
-            return Some(Err(e.refusal.clone()));
+            return Some(Held { decision: Err(e.refusal.clone()), due: false });
         }
         None
     }
@@ -503,6 +534,19 @@ pub async fn require_verified(
 mod tests {
     use super::*;
     use rustls::client::danger::ServerCertVerifier as _;
+
+    /// Give `v` a positive for `signer` that scan confirmed `ago`.
+    async fn verified_ago(v: &Verifier, signer: Address, ago: Duration) {
+        let then = Instant::now() - ago;
+        let positive = CacheEntry {
+            verified: true,
+            refusal: String::new(),
+            damp: Duration::ZERO,
+            at: then,
+            confirmed_at: then,
+        };
+        v.cache.write().await.insert(("app".to_string(), signer), positive);
+    }
 
     fn test_cfg(url: String) -> VerifierConfig {
         VerifierConfig {
@@ -647,7 +691,7 @@ mod tests {
             .mount(&scan)
             .await;
 
-        let v = Verifier::new(test_cfg(scan.uri())).unwrap();
+        let v = Arc::new(Verifier::new(test_cfg(scan.uri())).unwrap());
 
         let no_wait = Duration::ZERO;
         assert!(v.require_verified("app", &good, no_wait).await.is_ok());
@@ -694,7 +738,7 @@ mod tests {
             .mount(&scan)
             .await;
 
-        let v = Verifier::new(test_cfg(scan.uri())).unwrap();
+        let v = Arc::new(Verifier::new(test_cfg(scan.uri())).unwrap());
         let fresh: Address = "0x4444444444444444444444444444444444444444".parse().unwrap();
         assert_eq!(v.require_verified("app", &fresh, SCAN_LAG_WAIT).await, Ok(()));
     }
@@ -714,7 +758,7 @@ mod tests {
             .mount(&scan)
             .await;
 
-        let v = Verifier::new(test_cfg(scan.uri())).unwrap();
+        let v = Arc::new(Verifier::new(test_cfg(scan.uri())).unwrap());
         let s: Address = "0x5555555555555555555555555555555555555555".parse().unwrap();
         let want = Err("attestation not verified: not registered on-chain per verifier".into());
         assert_eq!(v.require_verified("app", &s, Duration::ZERO).await, want);
@@ -750,7 +794,7 @@ mod tests {
             .mount(&scan)
             .await;
 
-        let v = Verifier::new(test_cfg(scan.uri())).unwrap();
+        let v = Arc::new(Verifier::new(test_cfg(scan.uri())).unwrap());
         let s: Address = "0x7777777777777777777777777777777777777777".parse().unwrap();
         assert_eq!(v.require_verified("app", &s, SCAN_LAG_WAIT).await, Ok(()));
     }
@@ -770,22 +814,80 @@ mod tests {
             .mount(&scan)
             .await;
 
-        let v = Verifier::new(test_cfg(scan.uri())).unwrap();
+        let v = Arc::new(Verifier::new(test_cfg(scan.uri())).unwrap());
         let s: Address = "0x6666666666666666666666666666666666666666".parse().unwrap();
-        let two_hours_ago = Instant::now() - Duration::from_secs(2 * 3600);
-        v.cache.write().await.insert(
-            ("app".to_string(), s),
-            CacheEntry {
-                verified: true,
-                refusal: String::new(),
-                damp: Duration::ZERO,
-                at: two_hours_ago,
-                confirmed_at: two_hours_ago,
-            },
-        );
+        verified_ago(&v, s, Duration::from_secs(2 * 3600)).await;
 
         let started = Instant::now();
         assert_eq!(v.require_verified("app", &s, SCAN_LAG_WAIT).await, Ok(()));
         assert!(started.elapsed() < SCAN_LAG_POLL);
+    }
+
+    /// Scan takes longer to fail than the caller waits (a peer gives up after 3 s). What comes of
+    /// the attempt is noted all the same, so the next call gets through on the held verdict.
+    #[tokio::test]
+    async fn a_caller_that_gives_up_does_not_take_the_outcome_with_it() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let scan = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/verify"))
+            .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_millis(800)))
+            .expect(1)
+            .mount(&scan)
+            .await;
+
+        let v = Arc::new(Verifier::new(test_cfg(scan.uri())).unwrap());
+        let peer: Address = "0x8888888888888888888888888888888888888888".parse().unwrap();
+        verified_ago(&v, peer, Duration::from_secs(2 * 3600)).await;
+
+        let patience = Duration::from_millis(200);
+        let first = v.require_verified("app", &peer, Duration::ZERO);
+        assert!(tokio::time::timeout(patience, first).await.is_err(), "scan was not asked");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let next = v.require_verified("app", &peer, Duration::ZERO);
+        assert_eq!(tokio::time::timeout(patience, next).await, Ok(Ok(())));
+    }
+
+    /// In the last minutes of its hour a verdict still answers at once, and scan is asked
+    /// meanwhile: no call waits for it, and a revocation is still noticed within the hour.
+    #[tokio::test]
+    async fn a_verdict_about_to_run_out_is_refreshed_while_it_answers() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let scan = MockServer::start().await;
+        let revoked: Address = "0x9999999999999999999999999999999999999999".parse().unwrap();
+        let recent: Address = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse().unwrap();
+        for (signer, asked) in [(revoked, 1), (recent, 0)] {
+            Mock::given(method("POST"))
+                .and(path("/verify"))
+                .and(body_partial_json(serde_json::json!({"signer": format!("{:#x}", signer)})))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"verified": false, "reason": "revoked"}))
+                        .set_delay(Duration::from_millis(500)),
+                )
+                .expect(asked)
+                .mount(&scan)
+                .await;
+        }
+
+        let v = Arc::new(Verifier::new(test_cfg(scan.uri())).unwrap());
+        verified_ago(&v, revoked, POSITIVE_REFRESH - REFRESH_AHEAD / 2).await;
+        verified_ago(&v, recent, POSITIVE_REFRESH - REFRESH_AHEAD * 2).await;
+
+        let started = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(v.require_verified("app", &revoked, Duration::ZERO).await, Ok(()));
+            assert_eq!(v.require_verified("app", &recent, Duration::ZERO).await, Ok(()));
+        }
+        assert!(started.elapsed() < Duration::from_millis(400), "a call waited for scan");
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let refused = v.require_verified("app", &revoked, Duration::ZERO).await;
+        assert!(refused.unwrap_err().contains("revoked"));
+        assert_eq!(v.require_verified("app", &recent, Duration::ZERO).await, Ok(()));
     }
 }

@@ -30,12 +30,31 @@ const NODE_LIST_TTL: Duration = Duration::from_secs(30);
 /// cost: at most one RPC call per app per this interval.
 const MISS_REFRESH_MIN: Duration = Duration::from_secs(5);
 
+/// Longest one nodeList lookup may take. The RPC client itself sets no limit, and callers queue
+/// for the lookup behind one lock: a lookup that hung in a background task, where no caller's
+/// timeout cancels it, would hold up every other one until the process restarts.
+const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// After a failed refresh, how long the last list is served before the RPC is asked again. While
+/// it is down each attempt can take `RPC_TIMEOUT`, longer than a peer waits for its answer.
+const RETRY_MIN: Duration = Duration::from_secs(10);
+
 struct NodeListEntry {
     addrs: Vec<Address>,
     fetched_at: Instant,
     /// Last refresh attempt forced by a miss, successful or not. A failed one does not move
     /// `fetched_at`, so without this a down RPC would be retried on every miss.
     miss_refresh_at: Option<Instant>,
+    /// When refreshing this entry last failed.
+    failed_at: Option<Instant>,
+}
+
+impl NodeListEntry {
+    /// Served as it is, without asking the RPC.
+    fn is_current(&self) -> bool {
+        self.fetched_at.elapsed() < NODE_LIST_TTL
+            || self.failed_at.is_some_and(|t| t.elapsed() < RETRY_MIN)
+    }
 }
 
 fn node_list_cache() -> &'static RwLock<HashMap<String, NodeListEntry>> {
@@ -108,10 +127,10 @@ async fn fetch_node_list(
 ) -> Result<Vec<Address>, KmsError> {
     let provider = provider_for(rpc_url).await?;
     let contract = TappRegistry::new(parse_contract(contract_address)?, provider);
-    contract
-        .get_node_list(app_id.to_string())
-        .call()
+    let lookup = contract.get_node_list(app_id.to_string());
+    tokio::time::timeout(RPC_TIMEOUT, lookup.call())
         .await
+        .map_err(|_| KmsError::ChainError(format!("getNodeList: no answer in {RPC_TIMEOUT:?}")))?
         .map_err(|e| KmsError::ChainError(format!("getNodeList failed: {}", e)))
 }
 
@@ -130,7 +149,7 @@ pub async fn get_signer_addresses(
 
     // Fast path: fresh cache hit — zero on-chain calls.
     if let Some(e) = node_list_cache().read().await.get(&key) {
-        if e.fetched_at.elapsed() < NODE_LIST_TTL {
+        if e.is_current() {
             return Ok(e.addrs.clone());
         }
     }
@@ -139,7 +158,7 @@ pub async fn get_signer_addresses(
     let _guard = refresh_lock().lock().await;
     // Someone may have refreshed while we waited for the lock.
     if let Some(e) = node_list_cache().read().await.get(&key) {
-        if e.fetched_at.elapsed() < NODE_LIST_TTL {
+        if e.is_current() {
             return Ok(e.addrs.clone());
         }
     }
@@ -153,6 +172,7 @@ pub async fn get_signer_addresses(
                     addrs: addrs.clone(),
                     fetched_at: Instant::now(),
                     miss_refresh_at: None,
+                    failed_at: None,
                 },
             );
             Ok(addrs)
@@ -161,7 +181,8 @@ pub async fn get_signer_addresses(
             crate::metrics::inc(&crate::metrics::m().chain_rpc_fail);
             // Stale fallback: serve the last known list rather than failing every request
             // while the RPC is rate-limited or flapping.
-            if let Some(old) = node_list_cache().read().await.get(&key) {
+            if let Some(old) = node_list_cache().write().await.get_mut(&key) {
+                old.failed_at = Some(Instant::now());
                 crate::metrics::inc(&crate::metrics::m().chain_stale_served);
                 tracing::warn!(error = %e, app_id, "nodeList refresh failed — serving stale cache");
                 return Ok(old.addrs.clone());
@@ -214,6 +235,7 @@ pub async fn get_signer_addresses_for(
                     addrs: fresh.clone(),
                     fetched_at: Instant::now(),
                     miss_refresh_at: Some(Instant::now()),
+                    failed_at: None,
                 },
             );
             Ok(fresh)
@@ -288,5 +310,44 @@ mod tests {
 
         let list = get_signer_addresses_for(&rpc.uri(), contract, app, &c).await.unwrap();
         assert!(!list.contains(&c));
+    }
+
+    /// An RPC that takes the connection and never answers is given up on.
+    #[tokio::test]
+    async fn an_rpc_that_never_answers_does_not_hold_the_lookup() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rpc = format!("http://{}", silent.local_addr().unwrap());
+        let lookup = fetch_node_list(&rpc, "0x00000000000000000000000000000000000000aa", "app");
+        let answer = tokio::time::timeout(RPC_TIMEOUT * 3, lookup).await.expect("still waiting");
+        assert!(answer.unwrap_err().to_string().contains("no answer"));
+    }
+
+    /// While the RPC fails, the last list serves, and not every caller asks again.
+    #[tokio::test]
+    async fn after_a_failed_refresh_the_last_list_serves_for_a_while() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(2) // the first call and the one after RETRY_MIN
+            .mount(&rpc)
+            .await;
+        let (contract, app) = ("0x00000000000000000000000000000000000000aa", "failing-rpc");
+        let (key, known) = (cache_key(&rpc.uri(), contract, app), vec![Address::repeat_byte(1)]);
+        let entry = NodeListEntry {
+            addrs: known.clone(),
+            fetched_at: Instant::now() - NODE_LIST_TTL,
+            miss_refresh_at: None,
+            failed_at: None,
+        };
+        node_list_cache().write().await.insert(key.clone(), entry);
+
+        for _ in 0..3 {
+            assert_eq!(get_signer_addresses(&rpc.uri(), contract, app).await.unwrap(), known);
+        }
+        if let Some(e) = node_list_cache().write().await.get_mut(&key) {
+            e.failed_at = Some(Instant::now() - RETRY_MIN);
+        }
+        assert_eq!(get_signer_addresses(&rpc.uri(), contract, app).await.unwrap(), known);
     }
 }

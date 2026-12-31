@@ -54,8 +54,9 @@ seeds = [
 
 # Request signatures. Calls between nodes and /app-key requests are signed over the whole
 # request whenever the other side supports it, and taken once; these refuse the old signature,
-# over a timestamp (and method) alone, which can be lifted onto another request. Leave off while
-# upgrading; turn each on once /peers shows every peer `full_signatures: true`
+# over a timestamp (and method) alone, which can be lifted onto another request, and, for
+# require_full_cluster, answers to gossip that no node signed. Leave off while upgrading; turn
+# each on once /peers shows every peer `full_signatures: true` and `signed_answers: true`
 # (require_full_cluster), or once every consuming tapp-server is >= 0.12.0
 # (require_full_consumers).
 # [auth]

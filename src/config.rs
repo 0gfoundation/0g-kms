@@ -22,9 +22,10 @@ pub struct Config {
 /// a cluster upgrades node by node and its consumers tapp-server by tapp-server.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AuthConfig {
-    /// Refuse an inter-node call without `signature-v2`, and a partial request that does not
-    /// carry the /app-key request it serves; send no old-style signature. Turn on once every
-    /// node runs a build that signs in full (`/peers` shows `full_signatures`).
+    /// Refuse an inter-node call without `signature-v2`, a partial request that does not carry
+    /// the /app-key request it serves, and an answer to a gossip push that is not signed; send
+    /// no old-style signature. Turn on once every node runs a build that signs both (`/peers`
+    /// shows `full_signatures` and `signed_answers`).
     #[serde(default)]
     pub require_full_cluster: bool,
     /// Refuse an /app-key request without `request_signature` (tapp-server < 0.12.0), here and

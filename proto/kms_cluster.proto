@@ -41,8 +41,8 @@ service KmsCluster {
   rpc RequestShard(ShardRequest) returns (EncryptedShard);
 
   // Gossip: exchange membership information.
-  // Caller sends its own NodeInfo; responder updates its peer table and
-  // returns its full known member list.  Acts as both discovery and heartbeat.
+  // Caller sends its own NodeInfo; responder updates its peer table and answers with its own
+  // NodeInfo and the members it knows, signed.  Acts as both discovery and heartbeat.
   rpc Gossip(GossipRequest) returns (GossipResponse);
 
   // Threshold-BLS DKG / resharing transport (push model). Each participant sends its
@@ -180,7 +180,21 @@ message GossipRequest {
 }
 
 message GossipResponse {
+  // LEGACY(unsigned gossip answers): the members the responder knows, for callers that predate
+  // `answer`. No one signs it, so whoever is on the path can write it; a caller that knows
+  // `answer` does not read it when there is one. Goes once no such node is left.
   repeated NodeInfo peers = 1;
+  bytes  answer    = 2;  // serialized GossipAnswer: bytes, so that the signature covers it as
+                         // sent and a field only a later build knows does not break the check
+  bytes  signature = 3;  // responder's recoverable secp256k1 signature (65 bytes) over
+                         // "kms-resp:Gossip:" ‖ caller_addr ‖ call ‖ answer, call being the
+                         // SHA-256 of what the caller signed (signature-v2) for this very push:
+                         // an answer recorded earlier, or given to another node, does not fit
+}
+
+message GossipAnswer {
+  NodeInfo self_info = 1;       // the responder, as in its own pushes
+  repeated NodeInfo peers = 2;  // the other members it knows
 }
 
 // ─── DKG / resharing messages ───────────────────────────────────────────────────

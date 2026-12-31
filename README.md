@@ -114,7 +114,7 @@ fresh genesis.
 |---|---|---|
 | `POST /app-key` | EIP-191 by a signer of the **requested** `app_id`, over the whole request (`request_signature`; taken once) | derive; every node asked for a partial checks the signed request too; response encrypted to the caller — hybrid (secp256k1 + ML-KEM-768) when it offers an ML-KEM key, else ECIES (docs/CLUSTER.md §4). `"version": 2` asks for a version-2 key (hybrid only); the response says which `version` it is |
 | `POST /refresh` | EIP-191 by the **app owner** (`Refresh:{ts}`; taken once) | proactive share rotation (needs all members healthy, single epoch) |
-| `GET /peers` | — | cluster view: `cluster_epoch`, `own_id`, `group_pubkey`, `leading_holders`, `recovery_threshold`; per peer `pq` (hybrid-capable), `full_signatures` and `k_check`, own `kem_pubkey_sha256` / `root_secret` / `k_capable` / `k_check`, and the `[pq]` and `[auth]` settings |
+| `GET /peers` | — | cluster view: `cluster_epoch`, `own_id`, `group_pubkey`, `leading_holders`, `recovery_threshold`; per peer `pq` (hybrid-capable), `full_signatures`, `signed_answers` and `k_check`, own `kem_pubkey_sha256` / `root_secret` / `k_capable` / `k_check`, and the `[pq]` and `[auth]` settings |
 | `GET /sealed-share` | — | latest sealed blob (ciphertext; for restart re-injection) |
 | `GET /health` | — | liveness — the process is serving. Says nothing about cluster state |
 | `GET /ready` | — | 200 only when this node holds a share and knows the group pubkey; 503 otherwise |
@@ -135,8 +135,10 @@ convention), which is exactly the `tls_public_key` scan's evidence carries; boot
 other length, because a raw EC point pasted there would otherwise fail every handshake in a way
 indistinguishable from a scan outage. Verdicts are cached per (app_id, signer); signer keys rotate with the host's
 tapp-server, so cache generations track identity generations for free. Failure is closed *for
-the increment only*: a verified signer keeps working from cache while scan is down, an unseen
-signer is refused. Denials return 403; the app-key counter tags them `result="not_attested"`, and the gate's own
+the increment only*: a verified signer keeps working from cache while scan is down, for up to 24h,
+an unseen signer is refused. A verdict counts for an hour and is refreshed in the background from
+ten minutes before that: callers do not wait for scan, and a revocation is still noticed within
+the hour. Denials return 403; the app-key counter tags them `result="not_attested"`, and the gate's own
 counter is `kms_verifier_total{result="denied"}`. Note scan's `verified` requires the boot
 chain to match a **published reference set** — so a node running an image whose reference
 values were never published is a definite denial, not an outage; `verifier_denied` therefore
