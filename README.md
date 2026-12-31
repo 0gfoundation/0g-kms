@@ -135,8 +135,10 @@ convention), which is exactly the `tls_public_key` scan's evidence carries; boot
 other length, because a raw EC point pasted there would otherwise fail every handshake in a way
 indistinguishable from a scan outage. Verdicts are cached per (app_id, signer); signer keys rotate with the host's
 tapp-server, so cache generations track identity generations for free. Failure is closed *for
-the increment only*: a verified signer keeps working from cache while scan is down, an unseen
-signer is refused. Denials return 403; the app-key counter tags them `result="not_attested"`, and the gate's own
+the increment only*: a verified signer keeps working from cache while scan is down, for up to 24h,
+an unseen signer is refused. A verdict counts for an hour and is refreshed in the background from
+ten minutes before that: callers do not wait for scan, and a revocation is still noticed within
+the hour. Denials return 403; the app-key counter tags them `result="not_attested"`, and the gate's own
 counter is `kms_verifier_total{result="denied"}`. Note scan's `verified` requires the boot
 chain to match a **published reference set** — so a node running an image whose reference
 values were never published is a definite denial, not an outage; `verifier_denied` therefore
