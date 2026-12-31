@@ -1,14 +1,20 @@
+use std::collections::{hash_map::Entry, HashMap};
 use std::time::Duration;
 
+use ethers::types::Address;
 use futures::stream::{FuturesUnordered, StreamExt};
+use prost::Message;
 use tonic::{Request, Response, Status};
 
 use crate::{
-    auth::{authenticate, signed_call, verify_cluster_response, AuthContext},
+    auth::{
+        authenticate, cluster_signer, signed_call, signed_call_with_id, verify_cluster_response,
+        AuthContext, CallId,
+    },
     crypto::{
         dprf_message, dprf_partial, dprf_partial_signing_msg, dprf_sigma, dprf_verify,
-        partial_from_bytes, partial_to_bytes, shard_signing_msg, share_from_bytes,
-        sigma_to_app_key, sign_bytes,
+        gossip_answer_signing_msg, partial_from_bytes, partial_to_bytes, shard_signing_msg,
+        share_from_bytes, sigma_to_app_key, sign_bytes,
     },
     envelope::{
         learn_kem, open_own, open_reply, own_kem_key, request_kem, seal_for, verified_kem_key,
@@ -27,8 +33,8 @@ pub(crate) mod proto {
 use proto::{
     kms_cluster_server::{KmsCluster, KmsClusterServer},
     AppRequest, DkgRoundAck, DkgRoundMsg, DprfPartialRequest, EncryptedKPart, EncryptedPartial,
-    EncryptedShard, GossipRequest, GossipResponse, KGenesisAck, KGenesisRequest, KInfo, KemKey,
-    KPartialRequest, KSharesRequest, NodeInfo, ReshareAck, ReshareRequest, ShardRequest,
+    EncryptedShard, GossipAnswer, GossipRequest, GossipResponse, KGenesisAck, KGenesisRequest,
+    KemKey, KPartialRequest, KSharesRequest, NodeInfo, ReshareAck, ReshareRequest, ShardRequest,
 };
 
 pub fn service(state: AppState) -> KmsClusterServer<KmsClusterService> {
@@ -185,45 +191,15 @@ impl KmsCluster for KmsClusterService {
         let req = request.into_inner();
 
         // Update peer table with caller's info
-        if let Some(info) = req.self_info {
-            if !info.grpc_url.is_empty() {
-                let now = chrono::Utc::now().timestamp();
-                let addr_bytes: [u8; 20] = ctx.caller_eth_addr.into();
-                let mut table = self.state.peer_table.write().await;
-                let is_new = !table.contains_key(&addr_bytes);
-                // What we knew of its ML-KEM key carries over: this push only replaces it with
-                // a later one, or retires it if the node now sends none (see learn_kem).
-                let (mut kem, mut kem_floor) = table
-                    .get(&addr_bytes)
-                    .map(|p| (p.kem.clone(), p.kem_floor))
-                    .unwrap_or((None, 0));
-                learn_kem(
-                    &mut kem,
-                    &mut kem_floor,
-                    verified_kem_key(&addr_bytes, info.kem.as_ref()),
-                    true,
-                    now.max(0) as u64,
-                );
-                // Store the caller's pubkey recovered from their signature (authoritative),
-                // not a self-reported field.
-                table.insert(
-                    addr_bytes,
-                    PeerInfo {
-                        grpc_url: info.grpc_url.clone(),
-                        last_seen: now,
-                        pubkey: ctx.caller_pubkey.clone(),
-                        epoch: info.epoch,
-                        group_pubkey: info.group_pubkey.clone(),
-                        kem,
-                        kem_floor,
-                        // Its own word on K, straight from it: a push without the field is a
-                        // node that cannot hold K.
-                        k: info.k.map(|k| k.check),
-                    },
-                );
-                if is_new {
-                    tracing::info!(peer_url = %info.grpc_url, "gossip: peer registered");
-                }
+        let caller: [u8; 20] = ctx.caller_eth_addr.into();
+        if let Some(info) = req.self_info.filter(|i| !i.grpc_url.is_empty()) {
+            let now = chrono::Utc::now().timestamp();
+            let peer_url = info.grpc_url.clone();
+            let mut table = self.state.peer_table.write().await;
+            if caller != self.state.signing_key.eth_address
+                && record_own_word(&mut table, caller, &ctx.caller_pubkey, info, now)
+            {
+                tracing::info!(%peer_url, "gossip: peer registered");
             }
         }
 
@@ -248,7 +224,23 @@ impl KmsCluster for KmsClusterService {
             })
             .collect();
 
-        Ok(Response::new(GossipResponse { peers }))
+        // Signed, and for this push alone: over the network the answer decides whether a
+        // restarting node takes its share for stale and where its calls go.
+        let answer = GossipAnswer {
+            self_info: Some(own_node_info(&self.state).await.map_err(|e| {
+                tracing::error!(error = %e, "gossip: cannot describe this node");
+                Status::internal("answer unavailable")
+            })?),
+            peers: peers.clone(),
+        }
+        .encode_to_vec();
+        let msg = gossip_answer_signing_msg(&caller, &ctx.call, &answer);
+        let signature = sign_bytes(&self.state.signing_key.private_key, &msg).map_err(|e| {
+            tracing::error!(error = %e, "gossip answer signing failed");
+            Status::internal("answer signing failed")
+        })?;
+
+        Ok(Response::new(GossipResponse { peers, answer, signature }))
     }
 
     /// DKG/reshare transport: buffer an inbound round message for the session driver.
@@ -943,155 +935,120 @@ async fn gossip_round(state: &AppState) {
         return;
     }
 
-    // peer_table is the authoritative source: each node (eth_addr) has exactly one URL.
-    // Seeds are only used as bootstrap contacts when no peers are known yet.
-    // Once gossip registers a peer, its URL supersedes any seed URL for that node.
-    let mut targets: Vec<String> = {
-        let table = state.peer_table.read().await;
-        table.values().map(|p| p.grpc_url.clone()).collect()
-    };
-    if targets.is_empty() {
-        targets = state.config.cluster.seeds.clone();
+    // Whom the chain lists. Unreadable (or empty) says nothing about anyone: no peer is dropped
+    // for it, and none is taken on another's word.
+    let members = crate::chain::get_signer_addresses(
+        &state.config.chain.rpc_url,
+        &state.config.chain.contract_address,
+        &state.config.tapp.app_id,
+    )
+    .await
+    .unwrap_or_default();
+    if !members.is_empty() {
+        drop_former_members(&mut *state.peer_table.write().await, &members);
     }
-    targets.retain(|u| u != self_url);
 
+    let targets = gossip_targets(
+        &*state.peer_table.read().await,
+        &state.signing_key.eth_address,
+        &members,
+        &state.config.cluster,
+        chrono::Utc::now().timestamp(),
+    );
     if targets.is_empty() {
         return;
     }
 
-    let self_eth_addr = hex::encode(state.signing_key.eth_address);
-    let self_epoch = state.shard.read().await.as_ref().map(|s| s.epoch).unwrap_or(0);
-    let self_gpk = state.group_pubkey.read().await.clone().unwrap_or_default();
-    let self_kem = match own_kem_key(&state.signing_key) {
-        Ok(k) => k,
+    let self_info = match own_node_info(state).await {
+        Ok(i) => i,
         Err(e) => {
             tracing::warn!("gossip: cannot sign own ML-KEM key: {}", e);
             return;
         }
     };
-    let self_k = crate::kmaster::own_info(state).await;
 
     for target in &targets {
-        match push_gossip(
-            target,
+        let m = crate::metrics::m();
+        let (call, response) =
+            match push_gossip(target, self_info.clone(), &state.signing_key, &state.config).await {
+                Ok(r) => r,
+                Err(e) => {
+                    crate::metrics::inc(&m.gossip_push_fail);
+                    tracing::warn!(target = %target, error = %e, "gossip push failed");
+                    continue;
+                }
+            };
+        let answer = match check_answer(state, target, &call, response).await {
+            Ok(a) => a,
+            Err(reason) => {
+                crate::metrics::inc(&m.gossip_push_refused);
+                tracing::warn!(target = %target, %reason, "gossip answer refused");
+                continue;
+            }
+        };
+        crate::metrics::inc(&m.gossip_push_ok);
+        let now = chrono::Utc::now().timestamp();
+        m.gossip_last_success
+            .store(now, std::sync::atomic::Ordering::Relaxed);
+        learn_from_answer(
+            &mut *state.peer_table.write().await,
+            &state.signing_key.eth_address,
             self_url,
-            &self_eth_addr,
-            self_epoch,
-            &self_gpk,
-            &self_kem,
-            self_k.as_ref(),
-            &state.signing_key,
-            &state.config,
-        )
-        .await
-        {
-            Ok(received) => {
-                crate::metrics::inc(&crate::metrics::m().gossip_push_ok);
-                let now = chrono::Utc::now().timestamp();
-                crate::metrics::m()
-                    .gossip_last_success
-                    .store(now, std::sync::atomic::Ordering::Relaxed);
-                let mut table = state.peer_table.write().await;
-
-                // Our push to `target` succeeded — DIRECT evidence that the target itself is
-                // alive. This (and a peer pushing to us) are the only two things that refresh
-                // liveness.
-                for e in table.values_mut() {
-                    if &e.grpc_url == target {
-                        e.last_seen = now;
-                    }
-                }
-
-                for peer in received {
-                    if &peer.grpc_url == self_url || peer.grpc_url.is_empty() {
-                        continue;
-                    }
-                    match hex::decode(&peer.eth_addr) {
-                        Ok(bytes) if bytes.len() == 20 => {
-                            let mut key = [0u8; 20];
-                            key.copy_from_slice(&bytes);
-                            // Relayed, but signed by the peer itself: whoever passed it on
-                            // could not have made it up.
-                            let kem = verified_kem_key(&key, peer.kem.as_ref());
-                            // The secp256k1 key is relayed bare, so take it only if it is the
-                            // key of the address it is listed under — else a relay (or anyone
-                            // on the plaintext gRPC path) could have shares encrypted to its own.
-                            let pubkey_ok = !peer.pubkey.is_empty()
-                                && crate::auth::eth_address_from_pubkey(&peer.pubkey).0 == key;
-                            if !peer.pubkey.is_empty() && !pubkey_ok {
-                                tracing::warn!(eth_addr = %peer.eth_addr, "gossip: relayed pubkey does not match its address — ignored");
-                            }
-                            let now_u = now.max(0) as u64;
-                            table
-                                .entry(key)
-                                .and_modify(|e| {
-                                    e.grpc_url = peer.grpc_url.clone();
-                                    // RELAYED knowledge: update what we know about the peer
-                                    // (url/pubkey/epoch) but NEVER its liveness — otherwise a
-                                    // mesh keeps re-advertising a dead node and it never
-                                    // expires (a dead peer would keep being picked as a
-                                    // reshare dealer and stall every session).
-                                    if pubkey_ok {
-                                        e.pubkey = peer.pubkey.clone();
-                                    }
-                                    // Epoch is monotonic per node; take the larger so a stale
-                                    // gossip entry can't drag a peer's known epoch backwards.
-                                    e.epoch = e.epoch.max(peer.epoch);
-                                    // Last non-empty value wins: a peer that has not reported
-                                    // one yet must not erase what we already learned about it,
-                                    // or a fork would flicker in and out of view.
-                                    if !peer.group_pubkey.is_empty() {
-                                        e.group_pubkey = peer.group_pubkey.clone();
-                                    }
-                                    learn_kem(&mut e.kem, &mut e.kem_floor, kem.clone(), false, now_u);
-                                })
-                                .or_insert_with(|| {
-                                    tracing::info!(peer_url = %peer.grpc_url, "gossip: discovered new peer");
-                                    PeerInfo {
-                                        grpc_url: peer.grpc_url.clone(),
-                                        // Known via relay only — not yet seen alive by US.
-                                        // We'll push to it next round; success bumps this.
-                                        last_seen: 0,
-                                        pubkey: if pubkey_ok { peer.pubkey.clone() } else { Vec::new() },
-                                        epoch: peer.epoch,
-                                        group_pubkey: peer.group_pubkey.clone(),
-                                        kem: kem.clone(),
-                                        kem_floor: 0,
-                                        // Until it pushes to us itself.
-                                        k: None,
-                                    }
-                                });
-                        }
-                        _ => tracing::warn!(eth_addr = %peer.eth_addr, "gossip: invalid eth_addr in response"),
-                    }
-                }
-
-                // No prune: membership is anchored on the on-chain nodeList (bounded), and
-                // entries carry value even when stale (URL/pubkey/epoch for discovery and
-                // monotonic-epoch tracking). Liveness is judged per-use via `is_live`, not by
-                // evicting entries — eviction was self-defeating anyway, since relayed gossip
-                // kept resurrecting dead entries.
-            }
-            Err(e) => {
-                crate::metrics::inc(&crate::metrics::m().gossip_push_fail);
-                tracing::warn!(target = %target, error = %e, "gossip push failed");
-            }
-        }
+            &members,
+            target,
+            answer,
+            now,
+        );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Whom to push to. The peer table is the authority on where a node is: each has the one URL it
+/// gave, which supersedes the seed for it. The seeds are asked as well while there is a member
+/// we do not hear from, which at the start is all of them: if the first peer we know is one
+/// whose answers are refused, we would otherwise ask no other and never find the rest.
+fn gossip_targets(
+    table: &HashMap<[u8; 20], PeerInfo>,
+    own_addr: &[u8; 20],
+    members: &[Address],
+    cluster: &crate::config::ClusterConfig,
+    now: i64,
+) -> Vec<String> {
+    let mut targets: Vec<String> = table.values().map(|p| p.grpc_url.clone()).collect();
+    let silent = |m: &Address| m.0 != *own_addr && !table.get(&m.0).is_some_and(|p| p.is_live(now));
+    if targets.is_empty() || members.iter().any(silent) {
+        for seed in &cluster.seeds {
+            if !targets.contains(seed) {
+                targets.push(seed.clone());
+            }
+        }
+    }
+    targets.retain(|u| *u != cluster.self_url);
+    targets
+}
+
+/// What this node says of itself, in its pushes and in its answers to those of others.
+async fn own_node_info(state: &AppState) -> Result<NodeInfo, KmsError> {
+    Ok(NodeInfo {
+        grpc_url: state.config.cluster.self_url.clone(),
+        eth_addr: hex::encode(state.signing_key.eth_address),
+        // Left empty: the receiver takes our pubkey from the signature on the message (see
+        // `record_own_word`), not from this field.
+        pubkey: Vec::new(),
+        epoch: state.shard.read().await.as_ref().map(|s| s.epoch).unwrap_or(0),
+        group_pubkey: state.group_pubkey.read().await.clone().unwrap_or_default(),
+        kem: Some(own_kem_key(&state.signing_key)?),
+        k: crate::kmaster::own_info(state).await,
+    })
+}
+
+/// Push this node's info to `peer_url`. Returns what came back, unchecked (`check_answer`),
+/// and the id of the push it must be signed under.
 async fn push_gossip(
     peer_url: &str,
-    self_url: &str,
-    self_eth_addr: &str,
-    self_epoch: u64,
-    self_group_pubkey: &[u8],
-    self_kem: &KemKey,
-    self_k: Option<&KInfo>,
+    self_info: NodeInfo,
     own: &crate::tee::NodeKey,
     config: &crate::config::Config,
-) -> anyhow::Result<Vec<NodeInfo>> {
+) -> anyhow::Result<(CallId, GossipResponse)> {
     use tonic::transport::Channel;
 
     let channel = Channel::from_shared(peer_url.to_string())?
@@ -1102,25 +1059,549 @@ async fn push_gossip(
 
     let mut client = proto::kms_cluster_client::KmsClusterClient::new(channel);
 
-    let request = signed_call(
+    let (request, call) = signed_call_with_id(
         own,
         config,
         "Gossip",
         GossipRequest {
-            // pubkey left empty: the responder authoritatively records our pubkey by recovering
-            // it from the request signature (see the gossip handler), not from this field.
-            self_info: Some(NodeInfo {
-                grpc_url: self_url.to_string(),
-                eth_addr: self_eth_addr.to_string(),
-                pubkey: Vec::new(),
-                epoch: self_epoch,
-                group_pubkey: self_group_pubkey.to_vec(),
-                kem: Some(self_kem.clone()),
-                k: self_k.cloned(),
-            }),
+            self_info: Some(self_info),
         },
     )?;
 
-    let resp = client.gossip(request).await?.into_inner();
-    Ok(resp.peers)
+    Ok((call, client.gossip(request).await?.into_inner()))
+}
+
+// ─── What a push brings back ──────────────────────────────────────────────────
+
+/// The answer to a push, as far as it can be believed.
+#[derive(Debug)]
+enum Answer {
+    /// Signed for this push by a member: which one, its public key, and what it says.
+    Signed {
+        signer: [u8; 20],
+        pubkey: Vec<u8>,
+        answer: GossipAnswer,
+    },
+    /// LEGACY(unsigned gossip answers): from a node that predates them, or from whoever is on
+    /// the path. Goes with `GossipResponse.peers`.
+    Unsigned(Vec<NodeInfo>),
+}
+
+/// Who answered a push, and whether to listen. An answer without a member's signature on it for
+/// this very push (`call`) is refused, but for the unsigned one of an older node: that is taken
+/// until `[auth] require_full_cluster` is on, or a node at that URL has signed an answer.
+async fn check_answer(
+    state: &AppState,
+    target: &str,
+    call: &CallId,
+    response: GossipResponse,
+) -> Result<Answer, String> {
+    let GossipResponse { peers, answer, signature } = response;
+    if answer.is_empty() && signature.is_empty() {
+        if state.config.auth.require_full_cluster {
+            return Err("it is not signed, and [auth] require_full_cluster is on".into());
+        }
+        let table = state.peer_table.read().await;
+        if table.values().any(|p| p.signs_answers && p.grpc_url == target) {
+            return Err("it is not signed, though the node there has signed its answers".into());
+        }
+        return Ok(Answer::Unsigned(peers));
+    }
+    let msg = gossip_answer_signing_msg(&state.signing_key.eth_address, call, &answer);
+    let (signer, pubkey) = cluster_signer(&msg, &signature, &state.config)
+        .await
+        .map_err(|e| e.to_string())?;
+    let answer = GossipAnswer::decode(answer.as_slice()).map_err(|e| format!("unreadable: {e}"))?;
+    Ok(Answer::Signed { signer: signer.into(), pubkey, answer })
+}
+
+/// Enter what a member says of itself, in a push or an answer it signed: that replaces whatever
+/// was known of it. Returns whether the table did not have it yet.
+fn record_own_word(
+    table: &mut HashMap<[u8; 20], PeerInfo>,
+    addr: [u8; 20],
+    pubkey: &[u8],
+    info: NodeInfo,
+    now: i64,
+) -> bool {
+    let known = table.remove(&addr);
+    let is_new = known.is_none();
+    // What we knew of its ML-KEM key carries over: this only replaces it with a later one, or
+    // retires it if the node now sends none (see learn_kem).
+    let (mut kem, mut kem_floor, signs_answers) = known
+        .map(|p| (p.kem, p.kem_floor, p.signs_answers))
+        .unwrap_or((None, 0, false));
+    learn_kem(
+        &mut kem,
+        &mut kem_floor,
+        verified_kem_key(&addr, info.kem.as_ref()),
+        true,
+        now.max(0) as u64,
+    );
+    table.insert(
+        addr,
+        PeerInfo {
+            grpc_url: info.grpc_url,
+            last_seen: now,
+            // Recovered from its signature (authoritative), not a self-reported field.
+            pubkey: pubkey.to_vec(),
+            epoch: info.epoch,
+            group_pubkey: info.group_pubkey,
+            kem,
+            kem_floor,
+            // Its own word on K, straight from it: none is a node that cannot hold K.
+            k: info.k.map(|k| k.check),
+            signs_answers,
+        },
+    );
+    is_new
+}
+
+/// Drop whoever the chain no longer lists: a node replaced since, whose old signer would
+/// otherwise stay known — at a URL that is dead, or its successor's — for as long as this
+/// process runs.
+fn drop_former_members(table: &mut HashMap<[u8; 20], PeerInfo>, members: &[Address]) {
+    table.retain(|addr, p| {
+        let listed = members.contains(&Address::from(*addr));
+        if !listed {
+            tracing::info!(eth_addr = %hex::encode(addr), peer_url = %p.grpc_url, "gossip: dropped a node the chain no longer lists");
+        }
+        listed
+    });
+}
+
+/// Enter what the answer to our push to `target` says: of the node that signed it, and of the
+/// other members it knows.
+///
+/// A member's word on another is second hand. It is how a node hears of peers it has not met,
+/// and it is taken only for a node the chain lists, and only while we do not hear from that node
+/// ourselves: what it says of its own address and epoch is then newer, and no third party's to
+/// change.
+fn learn_from_answer(
+    table: &mut HashMap<[u8; 20], PeerInfo>,
+    own_addr: &[u8; 20],
+    own_url: &str,
+    members: &[Address],
+    target: &str,
+    answer: Answer,
+    now: i64,
+) {
+    let relayed = match answer {
+        Answer::Signed { signer, pubkey, answer } => {
+            // The signer is alive, and no one else is on account of sharing its URL.
+            if signer != *own_addr {
+                let mut info = answer.self_info.unwrap_or_default();
+                if info.grpc_url.is_empty() {
+                    info.grpc_url = target.to_string();
+                }
+                record_own_word(table, signer, &pubkey, info, now);
+                if let Some(p) = table.get_mut(&signer) {
+                    p.signs_answers = true;
+                }
+            }
+            answer.peers
+        }
+        Answer::Unsigned(peers) => {
+            // Something answers there; whoever we know at that URL counts as alive.
+            for p in table.values_mut().filter(|p| p.grpc_url == target) {
+                p.last_seen = now;
+            }
+            peers
+        }
+    };
+
+    for peer in relayed {
+        if peer.grpc_url.is_empty() || peer.grpc_url == own_url {
+            continue;
+        }
+        let addr: [u8; 20] = match hex::decode(&peer.eth_addr).map(<[u8; 20]>::try_from) {
+            Ok(Ok(a)) => a,
+            _ => {
+                tracing::warn!(eth_addr = %peer.eth_addr, "gossip: invalid eth_addr in response");
+                continue;
+            }
+        };
+        if addr == *own_addr || !members.contains(&Address::from(addr)) {
+            continue;
+        }
+        // Relayed, but signed by the peer itself: whoever passed it on could not have made it up.
+        let kem = verified_kem_key(&addr, peer.kem.as_ref());
+        // The secp256k1 key is relayed bare, so take it only if it is the key of the address it
+        // is listed under — else a relay could have shares encrypted to its own.
+        let pubkey_ok = !peer.pubkey.is_empty()
+            && crate::auth::eth_address_from_pubkey(&peer.pubkey).0 == addr;
+        if !peer.pubkey.is_empty() && !pubkey_ok {
+            tracing::warn!(eth_addr = %peer.eth_addr, "gossip: relayed pubkey does not match its address — ignored");
+        }
+        match table.entry(addr) {
+            Entry::Occupied(mut known) => {
+                let known = known.get_mut();
+                learn_kem(&mut known.kem, &mut known.kem_floor, kem, false, now.max(0) as u64);
+                if known.is_live(now) {
+                    continue;
+                }
+                // RELAYED knowledge: update what we know about the peer (url/pubkey/epoch) but
+                // NEVER its liveness — otherwise a mesh keeps re-advertising a dead node and it
+                // never expires (a dead peer would keep being picked as a reshare dealer and
+                // stall every session).
+                known.grpc_url = peer.grpc_url;
+                if pubkey_ok {
+                    known.pubkey = peer.pubkey;
+                }
+                // Epoch is monotonic per node; take the larger so a stale gossip entry can't
+                // drag a peer's known epoch backwards.
+                known.epoch = known.epoch.max(peer.epoch);
+                // Last non-empty value wins: a peer that has not reported one yet must not
+                // erase what we already learned about it, or a fork would flicker in and out
+                // of view.
+                if !peer.group_pubkey.is_empty() {
+                    known.group_pubkey = peer.group_pubkey;
+                }
+            }
+            Entry::Vacant(new) => {
+                tracing::info!(peer_url = %peer.grpc_url, "gossip: discovered new peer");
+                new.insert(PeerInfo {
+                    grpc_url: peer.grpc_url,
+                    // Known via relay only — not yet seen alive by US. We'll push to it next
+                    // round; its answer bumps this.
+                    last_seen: 0,
+                    pubkey: if pubkey_ok { peer.pubkey } else { Vec::new() },
+                    epoch: peer.epoch,
+                    group_pubkey: peer.group_pubkey,
+                    kem,
+                    kem_floor: 0,
+                    // Until it speaks for itself.
+                    k: None,
+                    signs_answers: false,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{auth::eth_address_from_pubkey, config::Config, server::ShardState, tee::NodeKey};
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn node() -> NodeKey {
+        let sk = k256::ecdsa::SigningKey::random(&mut rand::thread_rng());
+        let addr = eth_address_from_pubkey(sk.verifying_key().to_encoded_point(false).as_bytes());
+        NodeKey::new(sk.to_bytes().into(), addr.0, None)
+    }
+
+    fn pubkey(key: &NodeKey) -> Vec<u8> {
+        k256::ecdsa::SigningKey::from_slice(&key.private_key)
+            .unwrap()
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// A chain whose nodeList for every app is `members`.
+    async fn chain(members: &[&NodeKey]) -> MockServer {
+        let mut list = format!("0x{:064x}{:064x}", 0x20, members.len());
+        for m in members {
+            list += &format!("{:0>64}", hex::encode(m.eth_address));
+        }
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": list}),
+            ))
+            .mount(&rpc)
+            .await;
+        rpc
+    }
+
+    fn config(rpc: &MockServer, self_url: &str, seeds: &[&str], strict: bool) -> Config {
+        let mut c: Config = toml::from_str(&format!(
+            r#"
+            [server]
+            [tapp]
+            app_id = "kms"
+            [chain]
+            rpc_url = "{}"
+            contract_address = "0x00000000000000000000000000000000000000aa"
+            [cluster]
+            threshold = 2
+            total_nodes = 3
+            self_url = "{self_url}"
+            seeds = {seeds:?}
+            "#,
+            rpc.uri()
+        ))
+        .unwrap();
+        c.auth.require_full_cluster = strict;
+        c
+    }
+
+    /// A node that holds a share of `epoch`, serving at `state.config.cluster.self_url`.
+    async fn serve(rpc: &MockServer, key: NodeKey, epoch: u64) -> AppState {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let state = AppState::new(config(rpc, &url, &[], false), key);
+        *state.shard.write().await = Some(ShardState {
+            shard_index: 1,
+            shard_bytes: vec![],
+            epoch,
+        });
+        let incoming = futures::stream::unfold(listener, |l| async {
+            Some((l.accept().await.map(|(socket, _)| socket), l))
+        });
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .layer(crate::auth::BodyDigestLayer)
+                .add_service(service(state.clone()))
+                .serve_with_incoming(incoming),
+        );
+        state
+    }
+
+    fn peer(url: &str, epoch: u64, last_seen: i64) -> PeerInfo {
+        PeerInfo {
+            grpc_url: url.into(),
+            last_seen,
+            pubkey: vec![],
+            epoch,
+            group_pubkey: vec![],
+            kem: None,
+            kem_floor: 0,
+            k: None,
+            signs_answers: false,
+        }
+    }
+
+    fn info(key: &NodeKey, url: &str, epoch: u64) -> NodeInfo {
+        NodeInfo {
+            grpc_url: url.into(),
+            eth_addr: hex::encode(key.eth_address),
+            pubkey: pubkey(key),
+            epoch,
+            ..Default::default()
+        }
+    }
+
+    fn addresses(keys: &[&NodeKey]) -> Vec<Address> {
+        keys.iter().map(|k| Address::from(k.eth_address)).collect()
+    }
+
+    /// One push is enough to know the peer itself — its address, epoch and key are its own word
+    /// — and to hear of the other members it knows. A node the chain does not list is not one.
+    #[tokio::test]
+    async fn a_push_brings_back_the_peer_s_own_word_and_whom_it_knows() {
+        let (a, b, c, gone) = (node(), node(), node(), node());
+        let rpc = chain(&[&a, &b, &c]).await;
+        let (b_addr, b_pubkey, c_addr) = (b.eth_address, pubkey(&b), c.eth_address);
+        let b = serve(&rpc, b, 7).await;
+        {
+            let mut table = b.peer_table.write().await;
+            table.insert(c_addr, peer("http://c", 6, NOW));
+            table.insert(gone.eth_address, peer("http://gone", 99, NOW));
+        }
+        let b_url = b.config.cluster.self_url.clone();
+        let a = AppState::new(config(&rpc, "http://a", &[&b_url], false), a);
+
+        gossip_round(&a).await;
+
+        let table = a.peer_table.read().await;
+        let seen = &table[&b_addr];
+        assert_eq!((seen.grpc_url.as_str(), seen.epoch), (b_url.as_str(), 7));
+        assert_eq!(seen.pubkey, b_pubkey);
+        assert!(seen.kem.is_some() && seen.signs_answers);
+        assert!(seen.is_live(chrono::Utc::now().timestamp()));
+        let heard_of = &table[&c_addr];
+        assert_eq!((heard_of.epoch, heard_of.last_seen), (6, 0), "second hand: known, not alive");
+        assert_eq!(table.len(), 2, "no node that the chain does not list");
+        drop(table);
+        assert_eq!(a.known_epoch().await, 7);
+        assert!(b.peer_table.read().await.contains_key(&a.signing_key.eth_address));
+    }
+
+    /// The answer decides which epoch a restarting node takes for the cluster's, so nothing but
+    /// what a member signed for this very push may pass.
+    #[tokio::test]
+    async fn an_answer_no_member_signed_for_this_push_is_refused() {
+        let (a, a2, b, stranger) = (node(), node(), node(), node());
+        let rpc = chain(&[&a, &a2, &b]).await;
+        let b = serve(&rpc, b, 3).await;
+        let url = b.config.cluster.self_url.clone();
+        let a = AppState::new(config(&rpc, "http://a", &[], false), a);
+        let a2 = AppState::new(config(&rpc, "http://a2", &[], false), a2);
+        let push = |from: AppState, to: String| async move {
+            let me = own_node_info(&from).await.unwrap();
+            push_gossip(&to, me, &from.signing_key, &from.config).await.unwrap()
+        };
+
+        let (call, good) = push(a.clone(), url.clone()).await;
+        assert!(matches!(
+            check_answer(&a, &url, &call, good.clone()).await,
+            Ok(Answer::Signed { signer, .. }) if signer == b.signing_key.eth_address
+        ));
+
+        // Changed on the way: another epoch for the node that signed it.
+        let mut said = GossipAnswer::decode(good.answer.as_slice()).unwrap();
+        said.self_info.as_mut().unwrap().epoch = u64::MAX - 1;
+        let altered = GossipResponse { answer: said.encode_to_vec(), ..good.clone() };
+        assert!(check_answer(&a, &url, &call, altered).await.is_err());
+        // An answer to an earlier push of ours, and one given to another node.
+        let (later, _) = push(a.clone(), url.clone()).await;
+        assert!(check_answer(&a, &url, &later, good.clone()).await.is_err());
+        assert!(check_answer(&a2, &url, &call, good.clone()).await.is_err());
+        // Without the signature, whether the rest is left or not, it is not an older node's.
+        let bare = GossipResponse { signature: vec![], ..good.clone() };
+        assert!(check_answer(&a, &url, &call, bare).await.is_err());
+
+        // A machine that is no member answers at a peer's address, correctly signed.
+        let stranger = serve(&rpc, stranger, 9).await;
+        let there = stranger.config.cluster.self_url.clone();
+        let (call, theirs) = push(a.clone(), there.clone()).await;
+        let e = check_answer(&a, &there, &call, theirs).await.unwrap_err();
+        assert!(e.contains("not a registered node"), "{e}");
+    }
+
+    /// An older node does not sign its answers. They are taken while the cluster is being
+    /// upgraded: not once the switch is on, nor from a node that has signed one.
+    #[tokio::test]
+    async fn an_unsigned_answer_is_an_older_node_s_until_the_switch_or_a_signed_one() {
+        let (a, b) = (node(), node());
+        let rpc = chain(&[&a, &b]).await;
+        let b_addr = b.eth_address;
+        let older = || GossipResponse { peers: vec![info(&b, "http://b", 3)], ..Default::default() };
+        let call = [0u8; 32];
+
+        let same = NodeKey::new(a.private_key, a.eth_address, None);
+        let lax = AppState::new(config(&rpc, "http://a", &[], false), same);
+        assert!(matches!(
+            check_answer(&lax, "http://b", &call, older()).await,
+            Ok(Answer::Unsigned(peers)) if peers.len() == 1
+        ));
+        let strict = AppState::new(config(&rpc, "http://a", &[], true), a);
+        assert!(check_answer(&strict, "http://b", &call, older()).await.is_err());
+
+        let signs = PeerInfo { signs_answers: true, ..peer("http://b", 3, NOW) };
+        lax.peer_table.write().await.insert(b_addr, signs);
+        assert!(check_answer(&lax, "http://b", &call, older()).await.is_err());
+        assert!(check_answer(&lax, "http://c", &call, older()).await.is_ok(), "another node");
+    }
+
+    /// What a member says of another is second hand: it does not move a node we hear from
+    /// ourselves, and brings in no one the chain does not list.
+    #[test]
+    fn a_member_s_word_on_others_does_not_outweigh_their_own() {
+        let (own, b, c, stranger) = (node(), node(), node(), node());
+        let members = addresses(&[&own, &b, &c]);
+        let mut table = HashMap::new();
+        record_own_word(&mut table, c.eth_address, &pubkey(&c), info(&c, "http://c", 5), NOW);
+        let says = |epoch| Answer::Signed {
+            signer: b.eth_address,
+            pubkey: pubkey(&b),
+            answer: GossipAnswer {
+                self_info: Some(info(&b, "http://b", 5)),
+                peers: vec![
+                    info(&c, "http://elsewhere", epoch),
+                    info(&stranger, "http://stranger", 1_000),
+                    info(&own, "http://own-old-address", 1_000),
+                ],
+            },
+        };
+        let hear = |table: &mut HashMap<_, _>, epoch, now| {
+            learn_from_answer(
+                table, &own.eth_address, "http://own", &members, "http://b", says(epoch), now,
+            )
+        };
+
+        hear(&mut table, 1_000, NOW + 60);
+        assert_eq!(table.len(), 2, "b and c, not the stranger, not ourselves");
+        let known: &PeerInfo = &table[&c.eth_address];
+        assert_eq!((known.grpc_url.as_str(), known.epoch, known.last_seen), ("http://c", 5, NOW));
+
+        // Silent for longer than the window: now others' word is all there is.
+        hear(&mut table, 6, NOW + 200);
+        let known: &PeerInfo = &table[&c.eth_address];
+        assert_eq!((known.grpc_url.as_str(), known.epoch), ("http://elsewhere", 6));
+        assert_eq!(known.last_seen, NOW, "and it does not bring a node back to life");
+        hear(&mut table, 4, NOW + 200);
+        assert_eq!(table[&c.eth_address].epoch, 6, "an epoch never goes back on hearsay");
+    }
+
+    /// A node replaced at the same address: its successor's answer is not a sign of its life,
+    /// and once the chain has dropped it, so have we.
+    #[test]
+    fn a_replaced_node_does_not_live_on_in_its_successor() {
+        let (own, before, after) = (node(), node(), node());
+        let members = addresses(&[&own, &after]);
+        let mut table = HashMap::new();
+        table.insert(before.eth_address, peer("http://b", 9, NOW - 300));
+        let answer = Answer::Signed {
+            signer: after.eth_address,
+            pubkey: pubkey(&after),
+            answer: GossipAnswer {
+                self_info: Some(info(&after, "http://b", 8)),
+                peers: vec![info(&before, "http://b", 9)],
+            },
+        };
+        learn_from_answer(
+            &mut table, &own.eth_address, "http://own", &members, "http://b", answer, NOW,
+        );
+        assert!(table[&after.eth_address].is_live(NOW));
+        assert!(!table[&before.eth_address].is_live(NOW));
+
+        drop_former_members(&mut table, &members);
+        assert_eq!(table.keys().collect::<Vec<_>>(), [&after.eth_address]);
+    }
+
+    /// The seeds are asked until every member is heard from, not only until the first is known:
+    /// that one's answers may be of no use. Afterwards a node is asked where it says it is.
+    #[test]
+    fn the_seeds_are_asked_until_every_member_is_heard_from() {
+        let (own, b, c) = (node(), node(), node());
+        let members = addresses(&[&own, &b, &c]);
+        let cluster: crate::config::ClusterConfig = toml::from_str(
+            r#"
+            threshold = 2
+            total_nodes = 3
+            self_url = "http://own"
+            seeds = ["http://b", "http://c-before", "http://own"]
+            "#,
+        )
+        .unwrap();
+        let mut table = HashMap::new();
+        let targets = |table: &HashMap<_, _>, members: &[Address], now| {
+            let mut t = gossip_targets(table, &own.eth_address, members, &cluster, now);
+            t.sort();
+            t
+        };
+        assert_eq!(targets(&table, &members, NOW), ["http://b", "http://c-before"]);
+        assert_eq!(targets(&table, &[], NOW), ["http://b", "http://c-before"], "no node list yet");
+
+        table.insert(b.eth_address, peer("http://b", 1, NOW));
+        assert_eq!(targets(&table, &members, NOW), ["http://b", "http://c-before"]);
+        table.insert(c.eth_address, peer("http://c", 1, NOW));
+        assert_eq!(targets(&table, &members, NOW), ["http://b", "http://c"]);
+        // Both fall silent.
+        let later = targets(&table, &members, NOW + 200);
+        assert_eq!(later, ["http://b", "http://c", "http://c-before"]);
+    }
+
+    /// From a node that signs nothing, as before: whoever is known at the address counts as
+    /// alive, and it can introduce members.
+    #[test]
+    fn an_older_node_s_answer_still_introduces_the_members() {
+        let (own, b, c, stranger) = (node(), node(), node(), node());
+        let members = addresses(&[&own, &b, &c]);
+        let mut table = HashMap::new();
+        table.insert(b.eth_address, peer("http://b", 5, 0));
+        let answer = Answer::Unsigned(vec![info(&c, "http://c", 5), info(&stranger, "http://s", 99)]);
+        learn_from_answer(
+            &mut table, &own.eth_address, "http://own", &members, "http://b", answer, NOW,
+        );
+        assert!(table[&b.eth_address].is_live(NOW));
+        assert_eq!(table[&c.eth_address].epoch, 5);
+        assert_eq!(table.len(), 2);
+    }
 }

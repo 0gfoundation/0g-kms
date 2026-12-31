@@ -166,8 +166,9 @@ onto any other call of the method within the timestamp window, changing the goss
 addresses, a DKG message, or the app and material of a partial request. It is refused from a
 node once that node has signed in full to this one (until this one restarts), and from every
 node under `[auth] require_full_cluster`, which also stops sending it: turn it on once
-`/peers` shows `full_signatures: true` for every peer. The responder recovers the caller's
-address, checks the timestamp window, and verifies the caller is in the on-chain nodeList. Payloads (partials, shares, DKG round-1 p2p) are encrypted to the
+`/peers` shows `full_signatures: true` and `signed_answers: true` for every peer. The responder
+recovers the caller's address, checks the timestamp window, and verifies the caller is in the
+on-chain nodeList. Payloads (partials, shares, DKG round-1 p2p) are encrypted to the
 recipient — hybrid (secp256k1 + ML-KEM-768) when its ML-KEM key is known, ECIES otherwise. A
 node vouches for its standing ML-KEM key with a signature by its node key over
 `"kms-kem:v1:" ‖ eth_addr ‖ u64be(signed_at) ‖ SHA-256(key)`; a key whose signature does not
@@ -186,6 +187,24 @@ hybrid, so peers wait for its round 0, and it is the fallback key for a request 
 none — which `require_cluster` refuses, since a request signed the old way does not cover its
 body and whoever could alter it could strip its key. Identity is anchored on the on-chain
 nodeList — no shared secrets.
+
+**Answers** are signed by the node that gives them, and the caller checks that it is in the
+nodeList before using one: those that carry a partial, a share or K, and the one to a gossip
+push. That one is not encrypted. It says which epoch every member holds and where to reach it,
+and a node goes by it when it decides whether its sealed share is still good and which epoch
+comes next, so whoever could write it could make nodes throw their shares away. Its signature
+(`GossipResponse.signature`) covers `"kms-resp:Gossip:" ‖ caller_addr ‖ SHA-256(what the caller
+signed) ‖ answer`: it fits the one push it answers. An answer without one — from a build that
+predates it, or from anyone on the path — is refused from a node that has signed one before
+(until this one restarts), and from every node under `[auth] require_full_cluster`. While such a
+cluster is upgraded node by node, an upgraded node goes by what the older ones push to it.
+
+What an answer says about nodes other than the one that signed it is second hand. It is used
+only for nodes in the nodeList, and only for one this node has not heard from itself within the
+liveness window: a node's own word on its address and epoch comes first. A node that leaves the
+nodeList is dropped from the peer table at the next round. The `seeds` are asked along with the
+known peers while any member of the nodeList is not heard from, so no single peer, or whoever
+sits in front of it, can keep a starting node from finding the others.
 
 **Post-quantum.** ECIES to a secp256k1 key alone can be recorded now and opened once a quantum
 computer recovers that key from its (public) public key; hybrid needs ML-KEM broken as well.

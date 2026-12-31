@@ -115,6 +115,8 @@ pub struct Metrics {
 
     pub gossip_push_ok: AtomicU64,
     pub gossip_push_fail: AtomicU64,
+    /// Pushes whose answer was not signed by a member, and so was not used.
+    pub gossip_push_refused: AtomicU64,
     /// Unix seconds of the last gossip push that succeeded against any peer. 0 = never.
     pub gossip_last_success: AtomicI64,
     pub chain_rpc_ok: AtomicU64,
@@ -161,6 +163,7 @@ impl Metrics {
             verifier_scan_behind: AtomicU64::new(0),
             gossip_push_ok: AtomicU64::new(0),
             gossip_push_fail: AtomicU64::new(0),
+            gossip_push_refused: AtomicU64::new(0),
             gossip_last_success: AtomicI64::new(0),
             chain_rpc_ok: AtomicU64::new(0),
             chain_rpc_fail: AtomicU64::new(0),
@@ -880,17 +883,21 @@ pub async fn render(state: &AppState) -> String {
 
     let _ = write!(
         o,
-        "# HELP kms_gossip_push_total Outbound gossip pushes by outcome.\n\
+        "# HELP kms_gossip_push_total Outbound gossip pushes by outcome. refused: answered, but \
+         not with a member's signature, so the answer was ignored.\n\
          # TYPE kms_gossip_push_total counter\n\
          kms_gossip_push_total{{result=\"ok\"}} {}\n\
-         kms_gossip_push_total{{result=\"fail\"}} {}\n",
+         kms_gossip_push_total{{result=\"fail\"}} {}\n\
+         kms_gossip_push_total{{result=\"refused\"}} {}\n",
         m.gossip_push_ok.load(Relaxed),
         m.gossip_push_fail.load(Relaxed),
+        m.gossip_push_refused.load(Relaxed),
     );
     let last = m.gossip_last_success.load(Relaxed);
     g!(
         "kms_gossip_last_success_age_seconds",
-        "Seconds since the last gossip push that reached any peer. -1 = never succeeded. Growing \
+        "Seconds since the last gossip push that any peer answered (with its signature, where \
+         that is required). -1 = never succeeded. Growing \
          past a few rounds means this node is partitioned and its peer view is going stale.",
         "gauge",
         if last == 0 { "-1".into() } else { (now - last).to_string() },

@@ -242,7 +242,7 @@ pub fn sign_request(private_key: &[u8; 32], method: &str, timestamp: i64) -> Res
 // meant for one node being replayed to another; the domain tag + metadata stop cross-method
 // reuse and metadata rewriting.
 
-/// Domain-separated message a cluster ECIES response is signed over. Only the trailing
+/// Domain-separated message a cluster response is signed over. Only the trailing
 /// `ciphertext` is variable-length; every preceding field is fixed-size or delimited, so the
 /// concatenation is unambiguous.
 fn ecies_response_msg(method: &str, caller_addr: &[u8; 20], meta: &[u8], ciphertext: &[u8]) -> Vec<u8> {
@@ -277,6 +277,12 @@ pub fn k_response_signing_msg(
     ciphertext: &[u8],
 ) -> Vec<u8> {
     ecies_response_msg(method, caller_addr, &from_id.to_be_bytes(), ciphertext)
+}
+
+/// Message signed over the answer to a Gossip push, which is not encrypted: it says where the
+/// members are and which epoch they hold. `call` names the push it answers (`auth::CallId`).
+pub fn gossip_answer_signing_msg(caller_addr: &[u8; 20], call: &[u8; 32], answer: &[u8]) -> Vec<u8> {
+    ecies_response_msg("Gossip", caller_addr, call, answer)
 }
 
 /// Message signed over a shard response (RequestShard / GetShardContribution). `method`

@@ -53,6 +53,16 @@ pub struct AuthContext {
     /// Signed in full (signature-v2). A build that does so also forwards the /app-key request
     /// behind each partial request it sends, so one that sends none is not to be served.
     pub full: bool,
+    /// This call, for an answer to be signed under.
+    pub call: CallId,
+}
+
+/// Names one signed call: sha256 of what its caller signed. The nonce in a call signed in full
+/// makes it new every time, so an answer signed under it answers that call and no other.
+pub type CallId = [u8; 32];
+
+fn call_id(signed: &str) -> CallId {
+    Sha256::digest(signed.as_bytes()).into()
 }
 
 /// What signature-v2 signs.
@@ -76,14 +86,22 @@ pub fn signed_call<T: Message>(
     method: &str,
     msg: T,
 ) -> Result<Request<T>> {
+    signed_call_with_id(own, config, method, msg).map(|(request, _)| request)
+}
+
+/// [`signed_call`], and the id its answer is signed under.
+pub fn signed_call_with_id<T: Message>(
+    own: &NodeKey,
+    config: &Config,
+    method: &str,
+    msg: T,
+) -> Result<(Request<T>, CallId)> {
     let timestamp = chrono::Utc::now().timestamp();
     let nonce = hex::encode(rand::random::<[u8; 16]>());
     // tonic's prost codec writes exactly these bytes, which is what the peer hashes.
     let body: [u8; 32] = Sha256::digest(msg.encode_to_vec()).into();
-    let v2 = crate::crypto::sign_bytes(
-        &own.private_key,
-        call_message_v2(method, timestamp, &nonce, &body).as_bytes(),
-    )?;
+    let signed = call_message_v2(method, timestamp, &nonce, &body);
+    let v2 = crate::crypto::sign_bytes(&own.private_key, signed.as_bytes())?;
     let mut request = Request::new(msg);
     let md = request.metadata_mut();
     md.insert("timestamp", MetadataValue::try_from(timestamp.to_string())?);
@@ -93,7 +111,7 @@ pub fn signed_call<T: Message>(
         let old = crate::crypto::sign_request(&own.private_key, method, timestamp)?;
         md.insert("signature", MetadataValue::try_from(hex::encode(old))?);
     }
-    Ok(request)
+    Ok((request, call_id(&signed)))
 }
 
 /// Authenticate an inbound gRPC request.
@@ -126,6 +144,7 @@ pub async fn authenticate(
         .await
         .map_err(|reason| Status::permission_denied(format!("attestation gate: {}", reason)))?;
 
+    let call = call_id(&message);
     // 4. Once only. Recorded after the checks above, so only a member's calls take room here.
     if full {
         let key = replay_key("kms-call", &caller_eth_addr, message.as_bytes());
@@ -141,6 +160,7 @@ pub async fn authenticate(
         caller_pubkey,
         caller_eth_addr,
         full,
+        call,
     })
 }
 
@@ -447,12 +467,25 @@ pub fn recover_signer_address(message: &[u8], sig_bytes: &[u8]) -> Result<Addres
     Ok(eth_address_from_pubkey(&pubkey))
 }
 
-/// Verify a cluster ECIES-response signature: the signer of `message` must be a node
+/// Verify a cluster response signature: the signer of `message` must be a node
 /// currently registered in the on-chain nodeList. Confirms both origin (a real cluster
 /// member produced the response) and integrity (`message` binds the ciphertext + metadata).
-/// Callers MUST run this before decrypting/using a peer's ECIES response.
+/// Callers MUST run this before decrypting/using a peer's response.
 pub async fn verify_cluster_response(message: &[u8], sig_bytes: &[u8], config: &Config) -> Result<()> {
-    let signer = recover_signer_address(message, sig_bytes)?;
+    cluster_signer(message, sig_bytes, config).await.map(|_| ())
+}
+
+/// [`verify_cluster_response`], and which node it was: its address and public key.
+pub async fn cluster_signer(
+    message: &[u8],
+    sig_bytes: &[u8],
+    config: &Config,
+) -> Result<(Address, Vec<u8>)> {
+    if sig_bytes.len() != 65 {
+        return Err(anyhow!("signature must be 65 bytes, got {}", sig_bytes.len()));
+    }
+    let pubkey = recover_pubkey(message, sig_bytes)?;
+    let signer = eth_address_from_pubkey(&pubkey);
     let nodes = get_signer_addresses_for(
         &config.chain.rpc_url,
         &config.chain.contract_address,
@@ -470,7 +503,7 @@ pub async fn verify_cluster_response(message: &[u8], sig_bytes: &[u8], config: &
     crate::verifier::require_verified(&config.tapp.app_id, &signer, Duration::ZERO)
         .await
         .map_err(|reason| anyhow!("response signer failed attestation gate: {}", reason))?;
-    Ok(())
+    Ok((signer, pubkey))
 }
 
 /// Verify that `addr` is registered in getNodeList(own_app_id) on-chain.
@@ -607,6 +640,13 @@ mod tests {
         )
         .unwrap();
         assert_ne!(c.addr.0, own.eth_address);
+
+        // Both sides name the call alike, and the next one differently: its answer is signed so.
+        let (request, id) = signed_call_with_id(&own, &cfg, "Gossip", sent.clone()).unwrap();
+        let c = recover_caller(request.metadata(), &received(&request, &sent), "Gossip", &cfg);
+        assert_eq!(call_id(&c.unwrap().message), id);
+        let (_, next) = signed_call_with_id(&own, &cfg, "Gossip", sent.clone()).unwrap();
+        assert_ne!(id, next);
 
         // No digest (the body could not be read): refused, not checked the old way.
         assert!(recover_caller(request.metadata(), &no_extensions(), "Gossip", &cfg).is_err());

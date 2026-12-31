@@ -29,8 +29,8 @@ pub const PEER_LIVENESS_WINDOW_SECS: i64 = 90;
 #[derive(Clone, Debug)]
 pub struct PeerInfo {
     pub grpc_url: String,
-    /// Unix seconds of the last DIRECT contact with this peer (it pushed gossip to us, or our
-    /// push to it succeeded). 0 = known only via relay, never directly seen. Relayed entries
+    /// Unix seconds of the last DIRECT contact with this peer (it pushed gossip to us, or it
+    /// answered our push). 0 = known only via relay, never directly seen. Relayed entries
     /// must not touch this — "known" and "alive" are different things.
     pub last_seen: i64,
     /// Uncompressed secp256k1 pubkey (65 bytes), learned via gossip. Empty until known;
@@ -53,8 +53,11 @@ pub struct PeerInfo {
     /// it has none (see `envelope::learn_kem`). Unix seconds; 0 = no such report.
     pub kem_floor: u64,
     /// The peer's K state, from its own gossip only: `None` = it cannot hold K (or has not
-    /// pushed to us yet), `Some(empty)` = it holds none yet, else its K check value.
+    /// spoken to us yet), `Some(empty)` = it holds none yet, else its K check value.
     pub k: Option<Vec<u8>>,
+    /// It has signed an answer to a gossip push of ours. From then on an answer from its URL
+    /// that is not signed is refused, `[auth] require_full_cluster` or not.
+    pub signs_answers: bool,
 }
 
 impl PeerInfo {
@@ -149,7 +152,8 @@ impl AppState {
 
     /// Highest polynomial epoch this node currently knows about: its own share's epoch and
     /// every peer epoch learned via gossip. The cluster's live epoch is the max any member
-    /// holds; a fresh cluster (no shares anywhere) is 0.
+    /// holds; a fresh cluster (no shares anywhere) is 0. Only members count: a node the chain
+    /// does not list is not taken into the table, and one it no longer lists is dropped.
     pub async fn known_epoch(&self) -> u64 {
         let own = self.shard.read().await.as_ref().map(|s| s.epoch).unwrap_or(0);
         let peer_max = self
@@ -643,6 +647,9 @@ pub async fn handle_peers(State(state): State<AppState>) -> impl IntoResponse {
                 // its calls signed the old way are refused from then on. All true (once each
                 // has gossiped to us) is when [auth] require_full_cluster can be turned on.
                 "full_signatures": crate::auth::signs_in_full(&Address::from(*addr)),
+                // Whether it has signed an answer to a gossip push of ours since we started.
+                // The same switch refuses the answers of a node that does not.
+                "signed_answers": p.signs_answers,
                 // Its K: null = it cannot hold K, "" = it holds none yet, else its K check
                 // value, which must equal ours.
                 "k_check": p.k.as_ref().map(hex::encode),

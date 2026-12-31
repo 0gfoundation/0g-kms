@@ -222,7 +222,10 @@ groups:
           summary: "{{ $labels.node }} has not reached any peer for {{ $value | humanizeDuration }}"
           description: >-
             This node is partitioned. Its peer view is going stale, and other nodes will stop
-            counting it as live — the earliest signal of a network split.
+            counting it as live — the earliest signal of a network split. If
+            kms_gossip_push_total{result="refused"} is growing meanwhile, peers are reached but
+            their answers carry no member's signature: under [auth] require_full_cluster a peer
+            runs an older build, or something on the path is answering instead.
 
       - alert: KmsChainServingStaleNodeList
         expr: increase(kms_chain_stale_served_total[15m]) > 0
